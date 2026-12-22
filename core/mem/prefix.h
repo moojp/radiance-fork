@@ -401,7 +401,7 @@ public:
     int64_t park_snapshot_commit(const ParkSnapshot& plan);
     /* Whether drop_vram() takes its no-host-tier branch: the case park persistence is for. A
      * demotable host tier already keeps entries off-device and restorable. */
-    bool kv_persist_supported() const;
+    bool needs_snapshot_persist() const;
     /* Entries the last park kept across it (diagnostic). */
     int64_t kvstream_park_kept() const { return kvstream_park_kept_; }
     /* Diagnostic: the LRU order, oldest first. */

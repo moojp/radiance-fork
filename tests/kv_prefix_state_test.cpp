@@ -466,7 +466,7 @@ TEST(prefix_cache_park_keeps_a_streamed_groups_entries_and_they_still_hit) {
     REQUIRE_OK(rig.init());
     REQUIRE(rig.kv.plan(S_FULL)->streamed());        /* the group really streams */
     CHECK(!rig.pc.demotable());                     /* a streamed group blocks host-tier demotion */
-    CHECK(rig.pc.kv_persist_supported());           /* ...so drop_vram takes the no-tier branch */
+    CHECK(rig.pc.needs_snapshot_persist());        /* ...so drop_vram takes the no-tier branch */
     const int64_t baseline = rig.kv.live_blocks(S_FULL);  /* a streamed group keeps a live-block floor */
 
     const std::vector<int32_t> promptA = make_prompt(1000, 64);   /* 4 blocks */
@@ -565,6 +565,58 @@ TEST(prefix_cache_park_keeps_a_multi_group_conversation_and_snapshots_the_reside
 
     rig.pc.clear();
     CHECK_EQ(rig.kv.live_blocks(S_FULL), baseline);   /* clear() hands every block back */
+}
+
+TEST(prefix_cache_park_snapshots_a_shared_prefix_once) {
+    /* Two sessions whose block lists overlap must snapshot the shared blocks ONCE: the plan
+     * dedups with a set, and the engine's D2H/H2D copies each cover every listed block exactly
+     * one time. The rig's KVManager is prefix-content-addressed -- the property test's own
+     * invariant is "Shared physical block is legal ONLY for identical prefix tokens" -- so a
+     * session that continues another's prefix adopts its blocks and extends them. */
+    StreamRig rig;
+    REQUIRE_OK(rig.init(/*kv_mib=*/16, /*extra_full=*/true));
+
+    const std::vector<int32_t> promptA = make_prompt(1000, 64);   /* 4 blocks: b1..b4 */
+    REQUIRE_OK(rig.publish(1, promptA));
+
+    /* Session 2 continues from session 1's prefix: the lookup hits 4 entries, adopt() shares
+     * b1..b4, ensure() adds two fresh ones. Its S_FULL2 table is b1..b6. */
+    std::vector<int32_t> promptB = promptA;
+    for (int i = 0; i < 32; ++i) promptB.push_back(5000 + i);
+    const uint64_t sid = 2;
+    REQUIRE_OK(rig.kv.add_sequence(sid));
+    std::vector<std::vector<int32_t>> hit_blocks;
+    const CacheHit hit = rig.pc.lookup(promptB, {}, &hit_blocks, nullptr, sid);
+    REQUIRE(hit.n_attn_tokens >= 64);
+    REQUIRE_EQ(hit_blocks.size(), rig.pc.cached_groups().size());
+    for (size_t i = 0; i < hit_blocks.size(); ++i)
+        REQUIRE_OK(rig.kv.adopt(sid, rig.pc.cached_groups()[i], hit_blocks[i], hit.n_attn_tokens));
+    REQUIRE_OK(rig.kv.ensure(sid, (int64_t)promptB.size()));
+    std::vector<std::vector<int32_t>> blks;
+    for (int32_t g : rig.pc.cached_groups()) blks.push_back(rig.kv.block_table(sid, g));
+    REQUIRE_OK(rig.pc.insert(sid, promptB, {}, blks, (int64_t)promptB.size()));
+    rig.kv.free_sequence(sid);
+    /* Content-addressed: session 2's first four block-ranges hash onto session 1's entries, so the
+     * cache holds 6 entries (b1..b6), not 4 + 6 -- the shared prefix is cached once. */
+    REQUIRE_EQ(rig.pc.size(), 6);
+
+    /* The plan keeps all 6 entries and describes their blocks once each: b1..b4 are shared by both
+     * sessions but cached once, so they are copied once, not twice. */
+    PrefixCache::ParkSnapshot snap;
+    REQUIRE_EQ(rig.park(true, 0, &snap), 0);
+    CHECK_EQ(snap.kept, 6);
+    REQUIRE_EQ(snap.groups.size(), (size_t)1);
+    CHECK_EQ(snap.groups[0].group, (int32_t)S_FULL2);
+    CHECK_EQ(snap.groups[0].blocks.size(), (size_t)6);
+    CHECK_EQ(snap.bytes, 6 * rig.kv.plan(S_FULL2)->bytes_per_block);
+    for (size_t i = 1; i < snap.groups[0].blocks.size(); ++i)
+        CHECK(snap.groups[0].blocks[i - 1] < snap.groups[0].blocks[i]);
+    /* Both sessions are freed, so every snapshot block is cache-held at refcount one (a block only
+     * the cache holds sits at refcount one, kv.h): the park kept them all, none leaked. */
+    for (const int32_t b : snap.groups[0].blocks)
+        CHECK_EQ(rig.kv.block_refcount(S_FULL2, b), 1);
+
+    rig.pc.clear();
 }
 
 TEST(prefix_cache_park_without_the_snapshot_drops_everything) {

@@ -463,8 +463,8 @@ public:
     int64_t  park_snapshot_plan(PrefixCache::ParkSnapshot* out, int64_t cap_bytes);
     int64_t  park_snapshot_commit(bool landed, const PrefixCache::ParkSnapshot* plan);
     /* Whether the prefix cache takes drop_vram()'s no-host-tier branch -- the case Engine::park's
-     * snapshot persistence is for (PrefixCache::kv_persist_supported). */
-    bool     prefix_kv_persist_supported();
+     * snapshot persistence is for (PrefixCache::needs_snapshot_persist). */
+    bool     prefix_needs_snapshot_persist();
     /* Least recently used entries leave VRAM until `enough()` (called under the step lock) holds
      * or the whole cache has gone; an entry with a host copy stays restorable as long as that
      * gives enough room. Returns how many went.

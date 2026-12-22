@@ -1429,7 +1429,7 @@ int64_t PrefixCache::park_snapshot_plan(ParkSnapshot* out, int64_t cap_bytes) co
         if (!e.in_lru) { out->drop.push_back(h); continue; }
         bool mirror = !e.blocks.empty();   /* an in-LRU entry with no blocks holds nothing in VRAM,
                                             * so there is nothing to copy: it counts as mirror-only
-                                            * and stays. Unreachable while kv_persist_supported()
+                                            * and stays. Unreachable while needs_snapshot_persist()
                                             * holds -- nothing demotes on this path. */
         for (size_t k = 0; k < e.blocks.size() && k < entry_groups_.size(); ++k) {
             const KVGroupPlan* p = kv_->plan(entry_groups_[k]);
@@ -1507,7 +1507,7 @@ int64_t PrefixCache::park_snapshot_drop(const ParkSnapshot& plan) {
     return dropped;
 }
 
-bool PrefixCache::kv_persist_supported() const {
+bool PrefixCache::needs_snapshot_persist() const {
     return !tiers_ || !tiers_->host_on() || !demotable_;
 }
 

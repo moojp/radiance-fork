@@ -297,7 +297,7 @@ struct IPrefixCache {
     /* Whether drop_vram() takes its no-host-tier branch -- the case park persistence is for:
      * a host tier (demotable) already keeps entries off-device and restorable, so persisting
      * them through a snapshot would be both wrong and unnecessary. */
-    virtual bool kv_persist_supported() const { return false; }
+    virtual bool needs_snapshot_persist() const { return false; }
     virtual int64_t entry_count() const { return 0; }
 
     /* Entries evicted, cumulative. Once the pool fills past the scheduler's reserve (a quarter of
@@ -692,7 +692,7 @@ struct PCBinding final : IPrefixCache {
     int64_t park_snapshot_commit(const PrefixCache::ParkSnapshot& plan) override {
         return m->park_snapshot_commit(plan);
     }
-    bool kv_persist_supported() const override { return m->kv_persist_supported(); }
+    bool needs_snapshot_persist() const override { return m->needs_snapshot_persist(); }
     void retire_ckpt_slot(int32_t slot) override { m->retire_ckpt_slot(slot); }
     void hold(const Request& r) override {
         media_keys(r, &mm_, salt_id);

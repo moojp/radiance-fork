@@ -975,9 +975,9 @@ int64_t Scheduler::park_snapshot_commit(bool landed, const PrefixCache::ParkSnap
     return dropped;
 }
 
-bool Scheduler::prefix_kv_persist_supported() {
+bool Scheduler::prefix_needs_snapshot_persist() {
     std::lock_guard<std::mutex> lk(mu_);
-    return pc_ != nullptr && cfg_.prefix_cache && pc_->kv_persist_supported();
+    return pc_ != nullptr && cfg_.prefix_cache && pc_->needs_snapshot_persist();
 }
 
 int64_t Scheduler::evict_prefix_until(const std::function<bool()>& enough) {

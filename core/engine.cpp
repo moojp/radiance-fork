@@ -130,12 +130,24 @@ int64_t kv_persist_cap_bytes() {
     static const int64_t mib = [] {
         const char* v = std::getenv("RADIANCE_KV_PERSIST_MIB");
         if (v == nullptr || !v[0]) return (int64_t)2048;
-        return (int64_t)atoll(v);
+        /* The env_i64 precedent (core/device/host.cpp): a value that is not a non-negative
+         * integer warns and falls back to the default -- a typo must not mean the opposite of a
+         * cap. An explicit 0 keeps its documented meaning: no cap (park_snapshot_plan). */
+        char* end = nullptr;
+        const long long n = std::strtoll(v, &end, 10);
+        if (end == v || n < 0) {
+            RAD_WARN("RADIANCE_KV_PERSIST_MIB=\"%s\" is not a non-negative integer; using 2048", v);
+            return (int64_t)2048;
+        }
+        return (int64_t)n;
     }();
     return mib > 0 ? mib << 20 : 0;
 }
-/* Segments per rad_memcpy_list_async submission: the list runs on the card's DMA engine and is
- * read at the call, so a huge one would pin it; a few thousand small fragments is ample. */
+/* Segments per rad_memcpy_list_async submission: the backend writes the list's descriptor packets
+ * into the card's 1 MiB DMA ring under the queue lock (core/device/aql.cpp, kDmaRingBytes), and a
+ * list big enough to fill the ring makes the submit spin ("a full DMA ring") while holding the
+ * queue, so every other submitter on that card waits; a few thousand segments keep each
+ * submission well under it. */
 constexpr int kParkKvSegChunk = 4096;
 }
 
@@ -1040,7 +1052,7 @@ bool Engine::kv_persist_on() {
     /* A flex-backed pool backs only the stripes under the live mark: whether a cached block's
      * device copy is even there to snapshot is a question this path does not answer. */
     if (ranks_[0]->kv.flex()) return false;
-    return sched_.prefix_kv_persist_supported();
+    return sched_.prefix_needs_snapshot_persist();
 }
 
 /* Park: copy every block the kept entries reference in a non-streamed group into pinned host
@@ -1145,7 +1157,10 @@ int Engine::park_kv_snapshot_take(const PrefixCache::ParkSnapshot& plan) {
                 segs.push_back({c.dev, static_cast<char*>(sr.buf) + c.host_off, c.bytes});
             for (size_t i = 0; i < segs.size() && rc >= 0; i += kParkKvSegChunk) {
                 const int n = (int)std::min<size_t>(segs.size() - i, (size_t)kParkKvSegChunk);
-                rc = rad_memcpy_list_async(segs.data() + i, n, /*flags=*/0, st);
+                /* RAD_COPY_YIELD: the copy runs beside co-resident models' collectives (the
+                 * mover's swaps and the tier executor's copies do the same); free when the card's
+                 * link was never held. */
+                rc = rad_memcpy_list_async(segs.data() + i, n, RAD_COPY_YIELD, st);
             }
             if (rc >= 0) rc = rad_stream_sync(st);
         }
@@ -1179,7 +1194,7 @@ int Engine::park_kv_snapshot_restore() {
                 segs.push_back({static_cast<char*>(sr.buf) + c.host_off, c.dev, c.bytes});
             for (size_t i = 0; i < segs.size() && rc >= 0; i += kParkKvSegChunk) {
                 const int n = (int)std::min<size_t>(segs.size() - i, (size_t)kParkKvSegChunk);
-                rc = rad_memcpy_list_async(segs.data() + i, n, /*flags=*/0, st);
+                rc = rad_memcpy_list_async(segs.data() + i, n, RAD_COPY_YIELD, st);
             }
             if (rc >= 0) rc = rad_stream_sync(st);
         }
