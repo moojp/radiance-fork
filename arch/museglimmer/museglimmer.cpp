@@ -1297,11 +1297,12 @@ RAD_ARCH_PROBE(museglimmer)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN_CLAIMS(museglimmer, "0.1.0",
-                       "Meta Muse Glimmer 30B dense (bf16 or compressed-tensors): encoding-aware "
+                       "Meta Muse Glimmer 30B dense (bf16, compressed-tensors or fractional_q4): encoding-aware "
                        "trunk linears, gated attention alternating sliding-window (rotary) and "
                        "NoPE full-attention layers, Gemma-2 style double norms, bf16 vision "
                        "tower, and DFlash or DFlash2 drafter",
                        { "museglimmer", "",                   0, 0 },
-                       { "museglimmer", "compressed-tensors", 0, 0 })
+                       { "museglimmer", "compressed-tensors", 0, 0 },
+                       { "museglimmer", "fractional_q4",      0, 0 })
 RAD_ARCH_CHAT_FORMAT(museglimmer)
 #endif
