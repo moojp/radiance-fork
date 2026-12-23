@@ -38,7 +38,7 @@ struct CardStat {
 /* rad::kTierCount, restated so this header need not include the program description (a tier
  * arrives here as a byte). liveview.cpp static_asserts that the two agree, since the per-tier
  * arrays below are indexed by tier. */
-enum { kLiveTiers = 5 };
+enum { kLiveTiers = 6 };
 
 /* The expert plane and the placement engine's activity on it.
  *
@@ -180,6 +180,16 @@ struct PassStat {
     int64_t dispatched = 0, unordered = 0;
 };
 
+/* Off-rank GPU tail telemetry, aggregated across armed ranks (present == false when off). */
+struct GpuTailStat {
+    bool        present = false;
+    int         dev = -1;
+    std::string arch;
+    int64_t     experts = 0, slab_bytes = 0;
+    uint64_t    passes = 0, expert_runs = 0, rows = 0, pads = 0, empty = 0, failed = 0;
+    uint64_t    bytes_read = 0, act_bytes = 0, busy_ns = 0, wait_ns = 0;
+};
+
 struct LiveSnapshot {
     int64_t     step = 0;
     std::string model;
@@ -194,6 +204,7 @@ struct LiveSnapshot {
     std::vector<CardStat> cards;
     ExpertPlane           experts;
     LinkStat              link;
+    GpuTailStat           gpu_tail;
     PassStat              passes;
 };
 

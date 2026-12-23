@@ -14,6 +14,7 @@
 
 #include "rad_core.h"
 #include "diag/diag.h"
+#include "runtime/gputail.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -702,6 +703,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-streaming", { "on" } },
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
+        { "--gpu-tail", { "0" } }, { "--gpu-tail-memory-mib", { "8192" } },
+        { "--gpu-tail-headroom-mib", { "2560" } },
         { "--embedding-placement", { "vram" } },
         { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
@@ -2226,6 +2229,27 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+}
+
+TEST(gpu_tail_flags_parse_and_refuse_invalid_lists) {
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "0" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "0,1" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "0,0" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "1,0,1,0" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "-1" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "1," }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "64" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--gpu-tail", "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail-headroom-mib", "1048576" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--gpu-tail-headroom-mib", "1048577" }), RAD_E_INVAL);
+    /* Single ordinal broadcasts to every TP rank; comma list indexes per rank. */
+    CHECK_EQ(tail_device_of("0", 0), 0);
+    CHECK_EQ(tail_device_of("0", 1), 0);
+    CHECK_EQ(tail_device_of("2,3", 0), 2);
+    CHECK_EQ(tail_device_of("2,3", 1), 3);
+    CHECK_EQ(tail_device_of("2,3", 2), -1);
+    CHECK_EQ(tail_device_of("0,0", 1), 0);
 }
 
 RAD_TEST_MAIN()

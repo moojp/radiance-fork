@@ -15,6 +15,9 @@
 #include "place/mover.h"
 #include "place/stager.h"
 #include "place/planner.h"
+#include "runtime/gputail.h"
+#include "runtime/gputail_proto.h"
+#include "runtime/tail.h"
 #include "runtime/xprefetch.h"
 
 #include <dirent.h>
@@ -6779,6 +6782,131 @@ TEST(pure_prefill_preserves_decode_heat_and_skips_file_pool_eviction) {
     (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
+}
+
+TEST(peer_vram_static_plan_and_untouched_mover_paging) {
+    /* Verify static Tier::PeerVRAM placement: spillover routed experts on eligible layers land in
+     * Tier::PeerVRAM with movable == false before HostPinned, while untouched Mover + HeatEngine
+     * dynamically page VRAM <-> HostPinned (including elastic loans and reclaim) cleanly. */
+    Fixture f;
+    for (int l = 0; l < 2; ++l) {
+        std::vector<rad_weight> ws;
+        for (int e = 0; e < 8; ++e) {
+            ws.push_back(f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                  std::to_string(e) + ".weight", 1 * MiB,
+                                  RAD_ACCESS_CONDITIONAL, l, e));
+        }
+        f.op("moe" + std::to_string(l), ws, false);
+    }
+
+    Config cfg = make_config("expert_tiered", /*vram_mib=*/8, /*host_mib=*/16);
+    std::vector<uint8_t> peer_layers = { 1, 0 };   /* layer 0 eligible, layer 1 ineligible */
+    PlannerInput in{};
+    in.program = &f.prog;
+    in.config = &cfg;
+    in.peer_vram_bytes = 4 * MiB;
+    in.peer_layers = &peer_layers;
+    Plan plan;
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    int n_vram = 0, n_peer_l0 = 0, n_peer_l1 = 0, n_host = 0;
+    for (const MoveUnit& mu : plan.units) {
+        if (mu.tier == Tier::VRAM) ++n_vram;
+        else if (mu.tier == Tier::PeerVRAM) {
+            CHECK(!mu.movable);
+            CHECK(mu.site == Site::Device);
+            if (mu.layer == 0) ++n_peer_l0;
+            else ++n_peer_l1;
+        } else if (mu.tier == Tier::HostPinned) {
+            ++n_host;
+        }
+    }
+    CHECK(n_vram > 0);
+    CHECK(n_peer_l0 > 0);
+    CHECK_EQ(n_peer_l1, 0);
+    CHECK(n_host > 0);
+    CHECK_EQ(plan.peer_budget, 4 * MiB);
+
+    /* Unmodified Mover + HeatEngine initialize and run cleanly without any PeerVRAM special cases. */
+    MoverRig rig;
+    CHECK_OK(rig.init(f.prog, plan));
+    HeatEngine heat;
+    CHECK_OK(heat.init(plan, HeatParams{}));
+    REQUIRE(heat.enabled());
+
+    /* PeerVRAM experts count as accelerator-resident (zero host-stream miss bytes) and are never
+     * proposed for heat swaps. */
+    const int32_t hist[8] = { 10, 10, 10, 10, 10, 10, 10, 10 };
+    for (int step = 0; step < 8; ++step) {
+        heat.observe(0, hist, 8, 1.0f);
+        heat.observe(1, hist, 8, 1.0f);
+    }
+    std::vector<Swap> swaps;
+    heat.step(&swaps);
+    for (const Swap& sw : swaps) {
+        CHECK(plan.units[(size_t)sw.promote].tier != Tier::PeerVRAM);
+        CHECK(plan.units[(size_t)sw.demote].tier != Tier::PeerVRAM);
+    }
+    CHECK_OK(rig.m.sync_transfers());
+    /* When 100% of spillover fits on static Tier::PeerVRAM (zero HostPinned/SSD units), the
+     * planner must not reserve mover shadow slots or pooled VRAM for dynamic paging. */
+    {
+        Config cfg_all_peer = make_config("expert_tiered", /*vram_mib=*/8, /*host_mib=*/16);
+        std::vector<uint8_t> both_layers = { 1, 1 };
+        PlannerInput in_ap{};
+        in_ap.program = &f.prog;
+        in_ap.config = &cfg_all_peer;
+        in_ap.peer_vram_bytes = 16 * MiB;
+        in_ap.peer_layers = &both_layers;
+        Plan plan_ap;
+        CHECK_OK(Planner(in_ap).plan(&plan_ap));
+        CHECK_EQ(plan_ap.totals.bytes[(int)Tier::HostPinned], (int64_t)0);
+        CHECK_EQ(plan_ap.totals.bytes[(int)Tier::SSD], (int64_t)0);
+        CHECK(plan_ap.totals.bytes[(int)Tier::PeerVRAM] > 0);
+        for (const SlabClass& sc : plan_ap.classes) {
+            CHECK_EQ(sc.n_shadow, (int64_t)0);
+            CHECK(!sc.pooled);
+        }
+    }
+}
+
+TEST(gputail_protocol_mask_ring_and_abi) {
+    /* tail_device_of parsing: shared ordinal, per-rank comma list, invalid inputs. */
+    CHECK_EQ(tail_device_of("", 0), -1);
+    CHECK_EQ(tail_device_of("0", 0), 0);
+    CHECK_EQ(tail_device_of("0", 1), 0);
+    CHECK_EQ(tail_device_of("2,3", 0), 2);
+    CHECK_EQ(tail_device_of("2,3", 1), 3);
+    CHECK_EQ(tail_device_of("2,3", 2), -1);
+    CHECK_EQ(tail_device_of("bad", 0), -1);
+
+    /* PeerMask bit operations across word boundaries. */
+    gt::PeerMask mask{};
+    gt::mask_set(mask, 0);
+    gt::mask_set(mask, 63);
+    gt::mask_set(mask, 64);
+    gt::mask_set(mask, 511);
+    CHECK(gt::mask_has(mask, 0));
+    CHECK(!gt::mask_has(mask, 1));
+    CHECK(gt::mask_has(mask, 63));
+    CHECK(gt::mask_has(mask, 64));
+    CHECK(gt::mask_has(mask, 511));
+    CHECK(!gt::mask_has(mask, -1));
+    CHECK(!gt::mask_has(mask, 512));
+
+    /* Monotonic sequence wrap skips 0 and alternates ping-pong slots. */
+    CHECK_EQ(gt::next_seq(0u), 1u);
+    CHECK_EQ(gt::next_seq(1u), 2u);
+    CHECK_EQ(gt::next_seq(0xFFFFFFFFu), 1u);
+    CHECK_EQ(gt::next_seq(0u) & (gt::kRingSlots - 1u), 1u);
+    CHECK_EQ(gt::next_seq(1u) & (gt::kRingSlots - 1u), 0u);
+
+    /* RadTailPost starts with struct_size for additive ABI evolution; host ring budget scales. */
+    RadTailPost tp{};
+    tp.struct_size = (uint32_t)sizeof(RadTailPost);
+    CHECK_EQ(tp.struct_size, (uint32_t)sizeof(RadTailPost));
+    CHECK(gpu_tail_host_ring_bytes(4096, 128) > 0);
 }
 
 RAD_TEST_MAIN()

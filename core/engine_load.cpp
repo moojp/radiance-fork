@@ -1732,7 +1732,27 @@ int Engine::load_weights() {
     int64_t n_out = 0;      /* destination overruns reported, capped */
 
     /* ============================================================== the walk */
-    for (auto& r : ranks_) {
+    /* Map each rank's devices: rank slots 0..ranks-1, plus unique tail device slots after them
+     * so sweep_container can stream Tier::PeerVRAM weights directly to each tail card. */
+    std::vector<int> devices;
+    devices.reserve(ranks_.size() * 2);
+    for (auto& r : ranks_) devices.push_back(r->device);
+    std::vector<int> tail_dev_slot(ranks_.size(), -1);
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        const int td = ranks_[ri]->tail_device;
+        if (td < 0) continue;
+        int slot = -1;
+        for (size_t k = 0; k < devices.size(); ++k)
+            if (devices[k] == td) { slot = (int)k; break; }
+        if (slot < 0) {
+            slot = (int)devices.size();
+            devices.push_back(td);
+        }
+        tail_dev_slot[ri] = slot;
+    }
+
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        auto& r = ranks_[ri];
         LogRank lr(r->index);
         /* Bind before allocating for this rank (as in plan()). */
         RAD_TRY(rad_dev_set(r->device));
@@ -1749,6 +1769,13 @@ int Engine::load_weights() {
          * demotion is a copyless drop (no D2H). --copyless-residents. */
         mc.copyless_residents = cfg_.copyless_residents;
         RAD_TRY(r->mover.init(r->program, r->plan, mc, &r->pools));
+        if (r->tail_device >= 0 && r->plan.totals.bytes[(int)Tier::PeerVRAM] > 0) {
+            RAD_TRY(r->peer_slab.open(r->tail_device, r->program, r->plan));
+            r->peer_slab.publish_to(r->mover);
+            RAD_INFO("load: rank %d, peer slab took %s on card %d (%lld experts)", r->index,
+                     humanb(r->peer_slab.total_bytes()).c_str(), r->tail_device,
+                     (long long)r->peer_slab.expert_count());
+        }
         /* What the mover took, before the first copy. Its slabs are allocated in init, so the pool
          * is as full as it will get; a load stopping with zero free is a placement failure, not
          * a loader one. */
@@ -1767,7 +1794,14 @@ int Engine::load_weights() {
          * starts. */
         const uint8_t* wp_lo = (const uint8_t*)r->pools.weights().base();
         const uint8_t* wp_hi = wp_lo + r->pools.weights().bytes();
-        auto dst_fits = [&](const void* p, int64_t len, const char* nm) {
+        auto dst_fits = [&](const void* p, int64_t len, const char* nm, bool peer) {
+            if (peer) {
+                if (r->peer_slab.contains(p, len)) return true;
+                if (++n_out <= 8)
+                    RAD_ERR("rank %d: '%s' writes %lld bytes at %p, outside peer slab on card %d",
+                            r->index, nm, (long long)len, p, r->tail_device);
+                return false;
+            }
             const uint8_t* q = (const uint8_t*)p;
             if (!wp_lo || (q >= wp_lo && q + len <= wp_hi)) return true;
             if (++n_out <= 8)
@@ -1970,8 +2004,12 @@ int Engine::load_weights() {
             /* Host-pool destinations stay a memcpy. The pool is pinned and device-mapped
              * (core/mem/pools.cpp), but an async host-to-host copy on this stack is the same memcpy
              * behind a stream, not a DMA, so streaming it would not overlap it with reads. */
-            const bool dev = w.tier == Tier::VRAM;
-            if (dev && !dst_fits(slot->ptr, w.stored_bytes, w.name.c_str())) return RAD_E_STATE;
+            const bool on_peer = w.tier == Tier::PeerVRAM;
+            const bool dev = w.tier == Tier::VRAM || on_peer;
+            const int dst_dev = on_peer ? r->tail_device : r->device;
+            const int dst_slot = on_peer ? tail_dev_slot[ri] : r->index;
+            if (dev && !dst_fits(slot->ptr, w.stored_bytes, w.name.c_str(), on_peer))
+                return RAD_E_STATE;
 
             /* This rank's share of the selected planes (format/share.h). */
             PlaneShare sh[RAD_ENC_MAX_PLANES];
@@ -1991,7 +2029,7 @@ int Engine::load_weights() {
                 StagedWeight sw;
                 sw.prog = &r->program;
                 sw.wi = i;
-                sw.device = r->device;
+                sw.device = dst_dev;
                 sw.dst = (uint8_t*)slot->ptr;
                 sw.dev = dev;
                 total += sw.lay_out_planes(sh, w.n_sel);
@@ -2023,7 +2061,7 @@ int Engine::load_weights() {
                 continue;
             }
 
-            RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, r->index, r->device,
+            RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, dst_slot, dst_dev,
                                           (uint8_t*)slot->ptr, dev, runs, staged, &total));
             ++n_loaded;
         }
@@ -2047,9 +2085,6 @@ int Engine::load_weights() {
     }
 
     /* ============================================================== the sweep */
-    std::vector<int> devices;
-    devices.reserve(ranks_.size());
-    for (auto& r : ranks_) devices.push_back(r->device);
     int64_t read_bytes = 0;
     int64_t staged_bytes = 0;
     for (const StagedWeight& sw : staged) staged_bytes += sw.in_bytes;
@@ -2132,22 +2167,46 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
     const bool host_only = destination == RefillDestination::Host;
     std::vector<LoadRun> runs;
     std::vector<StagedWeight> staged;
+    std::vector<int> devices;
+    devices.reserve(ranks_.size() * 2);
+    for (auto& r : ranks_) devices.push_back(r->device);
+    std::vector<int> tail_dev_slot(ranks_.size(), -1);
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        const int td = ranks_[ri]->tail_device;
+        if (td < 0) continue;
+        int slot = -1;
+        for (size_t k = 0; k < devices.size(); ++k)
+            if (devices[k] == td) { slot = (int)k; break; }
+        if (slot < 0) {
+            slot = (int)devices.size();
+            devices.push_back(td);
+        }
+        tail_dev_slot[ri] = slot;
+    }
+
     int64_t total = 0, n_weights = 0;
-    /* Each rank's stretches, sorted: the overlap test, and the clip every write of the refill
-     * keeps to, so a weight that runs past them leaves the memory beyond alone (not this
-     * refill's: on the card already, or a parked chunk with nothing mapped at it). Not resized
-     * once filled: the staged weights point into it. */
+    /* Each rank's stretches (rank device + optional peer tail device), sorted. Not resized once
+     * filled: staged weights point into these clip vectors. */
     std::vector<std::vector<std::pair<uint8_t*, uint8_t*>>> clips(ranks_.size());
+    std::vector<std::vector<std::pair<uint8_t*, uint8_t*>>> peer_clips(ranks_.size());
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         auto& r = ranks_[ri];
         LogRank lr(r->index);
         RAD_TRY(rad_dev_set(r->device));
-        std::vector<std::pair<uint8_t*, uint8_t*>>& on = clips[ri];
-        for (const PageSpan& s : spans)
-            if (s.device == r->device) on.push_back({ (uint8_t*)s.p, (uint8_t*)s.p + s.bytes });
-        if (on.empty()) continue;
-        std::sort(on.begin(), on.end());
-        auto touches = [&](const uint8_t* lo, int64_t n) {
+        auto& on_rank = clips[ri];
+        auto& on_peer = peer_clips[ri];
+        for (const PageSpan& s : spans) {
+            if (s.device == r->device)
+                on_rank.push_back({ (uint8_t*)s.p, (uint8_t*)s.p + s.bytes });
+            else if (r->tail_device >= 0 && s.device == r->tail_device)
+                on_peer.push_back({ (uint8_t*)s.p, (uint8_t*)s.p + s.bytes });
+        }
+        if (on_rank.empty() && on_peer.empty()) continue;
+        std::sort(on_rank.begin(), on_rank.end());
+        std::sort(on_peer.begin(), on_peer.end());
+        auto touches = [](const std::vector<std::pair<uint8_t*, uint8_t*>>& on,
+                          const uint8_t* lo, int64_t n) {
+            if (on.empty()) return false;
             auto it = std::upper_bound(on.begin(), on.end(),
                                        std::make_pair(const_cast<uint8_t*>(lo + n), const_cast<uint8_t*>(lo + n)));
             return it != on.begin() && std::prev(it)->second > lo;
@@ -2155,12 +2214,14 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             const WeightInfo& w = r->program.weights[i];
             if (w.tier == Tier::Mapped || w.alias_of > 0) continue;
-            /* Where the weight is now: its residency, which follows the expert slab's moves (the
-             * load gave every weight one). Never WeightInfo::ptr, which keeps the load's address:
-             * a unit the park dropped from the slab no longer owns that slot. */
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
             const uint8_t* at = slot ? (const uint8_t*)slot->ptr : nullptr;
-            if (!at || !touches(at, w.stored_bytes)) continue;
+            if (!at) continue;
+            const bool on_p = r->tail_device >= 0 && r->peer_slab.contains(at, w.stored_bytes);
+            const auto& on = on_p ? on_peer : on_rank;
+            if (!touches(on, at, w.stored_bytes)) continue;
+            const int dst_dev = on_p ? r->tail_device : r->device;
+            const int dst_slot = on_p ? tail_dev_slot[ri] : r->index;
             /* --weight-sidecar: a weight the sidecar stood in for at load is refilled from the sidecar too. */
             const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
             const RadFileEntry* e = se ? nullptr : file_->find(w.source);
@@ -2184,7 +2245,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                 StagedWeight sw;
                 sw.prog = &r->program;
                 sw.wi = i;
-                sw.device = r->device;
+                sw.device = dst_dev;
                 sw.dst = const_cast<uint8_t*>(at);
                 sw.dev = !host_only;
                 sw.clip = &on;
@@ -2202,7 +2263,7 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
                 continue;
             }
             const size_t run0 = runs.size(), staged0 = staged.size();
-            RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, r->index, r->device,
+            RAD_TRY(plan_container_weight(*file_, *e, r->program, i, sh, dst_slot, dst_dev,
                                           const_cast<uint8_t*>(at), !host_only, runs, staged, &total));
             if (staged.size() > staged0) staged.back().clip = &on;
             /* A run stored as is keeps to the clip: its rows, or the parts of them, inside it. */
@@ -2235,8 +2296,6 @@ int Engine::refill_weights(const std::vector<PageSpan>& spans, const char* what,
             ++n_weights;
         }
     }
-    std::vector<int> devices;
-    for (auto& r : ranks_) devices.push_back(r->device);
     if (host_only) {
         /* This optional batch owns at most 2 GiB of inputs in total (no mapped input arena or
          * per-worker gather scratch), 1 GiB of serialized partial-output scratch, and eight
@@ -2289,7 +2348,7 @@ int64_t Engine::fill_host(int64_t max_bytes) {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
     int64_t n = 0;
     {
-        TpCardPause pause(rank_devices());
+        TpCardPause pause(all_devices());
         n = dev_page_fill_host(owner_, max_bytes);
     }
     if (n < 0 || n >= max_bytes || !file_) return n;
@@ -2320,13 +2379,13 @@ int64_t Engine::fill_host(int64_t max_bytes) {
     }
     bool mapped = false;
     const int rc = refill_weights(spans, "host fill", [&] {
-        TpCardPause pause(rank_devices());
+        TpCardPause pause(all_devices());
         const int status = dev_page_fill_begin(owner_, chosen);
         mapped = status >= 0;
         return status;
     }, RefillDestination::Host);
     if (mapped) {
-        TpCardPause pause(rank_devices());
+        TpCardPause pause(all_devices());
         dev_page_fill_end(owner_, chosen, rc == RAD_OK);
     }
     return rc < 0 ? rc : n + got;

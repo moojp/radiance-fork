@@ -35,7 +35,9 @@
 #include "kvstream/plan.h"
 #include "mm/media.h"
 #include "runtime/arena.h"
+#include "runtime/gputail.h"
 #include "runtime/kvbind.h"
+#include "runtime/tail.h"
 #include "runtime/xprefetch.h"
 #include "sample/gbnf.h"
 #include "sched/scheduler.h"
@@ -2377,7 +2379,29 @@ int declare_ring_windows(KVManager& kv, const Program& prog) {
     return RAD_OK;
 }
 
+static int64_t tail_vram_budget_for(int tail_device, const Config& cfg,
+                                    int64_t max_embd = 0, int64_t max_ff = 0, int sharers = 1) {
+    if (tail_device < 0) return 0;
+    RadDeviceProps tp{};
+    if (rad_dev_props(tail_device, &tp) < 0 || tp.vram_bytes <= 0) return 0;
+    const int64_t MiB = (int64_t)1 << 20;
+    const int64_t n = std::max(1, sharers);
+    const int64_t free_b = tp.vram_free > 0 ? tp.vram_free : tp.vram_bytes;
+    const int64_t work_b =
+        (int64_t)kGpuTailTileSlots * (max_embd + (max_embd / 32) * 4 + 2 * max_ff * 2 +
+                                      max_ff + (max_ff / 32) * 4 + max_embd * 2) +
+        256LL * MiB;
+    const int64_t per_rank_work = std::max<int64_t>(512LL * MiB, work_b);
+    const int64_t reserve = cfg.gpu_tail_headroom_mib * MiB + n * per_rank_work;
+    int64_t total_avail = std::max<int64_t>(0, free_b - reserve);
+    if (cfg.gpu_tail_memory_mib > 0)
+        total_avail = std::min(total_avail, cfg.gpu_tail_memory_mib * MiB);
+    return total_avail / n;
+}
+
 int Engine::plan() {
+    std::vector<GpuTailProbe> peer_probes(ranks_.size());
+    std::vector<int64_t> peer_budget(ranks_.size(), 0);
     /* The budget is resolved once, for every rank, before any rank allocates. vram_budget_resolve
      * folds the smallest capacity with the largest program so one split fits every card, and
      * writes it into Config; per-rank resolution would let rank 1 measure a card rank 0 already
@@ -2577,20 +2601,61 @@ int Engine::plan() {
             late_lazy_bytes_ = std::max(late_lazy_bytes_, lazy);
             facts.push_back(f);
         }
-        /* The pinned host pool is the experts' other home, less the file tier's staging, which
-         * Planner::plan takes first. A host-placed embedding has its own room
-         * (Config::embedding_host_mib). With --weights-disk-tier on, routed experts past VRAM and
-         * the host pool stream from the container a layer at a time, so VRAM needs at most the
-         * file stager's two layer buffers (file_stage_vram), not every spilling expert. */
-        for (size_t i = 0; i < facts.size(); ++i) {
-            int64_t room = cfg_.host_pool_mib * ((int64_t)1 << 20);
-            if (cfg_.weights_disk_tier)
-                room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
-            const int64_t eff_room = std::max<int64_t>(room, 0);
-            facts[i].expert_floor = cfg_.weights_disk_tier
-                                        ? expert_vram_floor_disk(wfs[i], eff_room)
-                                        : expert_vram_floor(wfs[i], eff_room);
+        /* Static Tier::PeerVRAM (--gpu-tail): probe which routed trunk layers each peer card can
+         * execute with compatible weight layouts across the full M band, and split its free VRAM
+         * across sharing ranks. */
+        std::map<int, int> tail_sharers;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (ranks_[i]->tail_device < 0) continue;
+            gpu_tail_probe_layers(ranks_[i]->program, *reg_, plugin_options_,
+                                  ranks_[i]->tail_device, &peer_probes[i]);
+            if (peer_probes[i].n_eligible > 0) tail_sharers[ranks_[i]->tail_device]++;
         }
+        int64_t gt_host_ring_total = 0;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            if (ranks_[i]->tail_device < 0) continue;
+            const int td = ranks_[i]->tail_device;
+            if (peer_probes[i].n_eligible > 0) {
+                const int sh = std::max(1, tail_sharers[td]);
+                ranks_[i]->tail_vram_budget =
+                    tail_vram_budget_for(td, cfg_, peer_probes[i].max_embd,
+                                         peer_probes[i].max_ff, sh);
+                peer_budget[i] = ranks_[i]->tail_vram_budget;
+                if (peer_budget[i] > 0)
+                    gt_host_ring_total += gpu_tail_host_ring_bytes(peer_probes[i].max_embd,
+                                                                   peer_probes[i].max_nas);
+            } else {
+                RAD_WARN("rank %d: --gpu-tail card %d has no eligible routed MoE layers with "
+                         "compatible kernels/layouts; peer VRAM unused",
+                         ranks_[i]->index, td);
+            }
+        }
+        /* GpuTail pins its 2-slot host-mapped staging ring in Engine::start(); include it in
+         * late_step_host_bytes_ before broker_->host_room() and size_checkpoint_store(). */
+        late_step_host_bytes_ += gt_host_ring_total;
+        auto refresh_expert_floors = [&](bool draft_hosted) {
+            const int64_t MiB = (int64_t)1 << 20;
+            for (size_t i = 0; i < facts.size(); ++i) {
+                int64_t room = cfg_.host_pool_mib * MiB;
+                if (cfg_.weights_disk_tier)
+                    room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
+                if (draft_hosted) room -= align_up(wfs[i].draft_experts, MiB);
+                const int64_t peer_cap = std::min(peer_budget[i], peer_probes[i].eligible_bytes);
+                const int64_t eff_room = std::max<int64_t>(room, 0) + peer_cap;
+                if (draft_hosted) {
+                    facts[i].expert_floor =
+                        cfg_.weights_disk_tier
+                            ? expert_vram_floor_draft_hosted_disk(wfs[i], eff_room)
+                            : expert_vram_floor_draft_hosted(wfs[i], eff_room);
+                    facts[i].experts = std::max<int64_t>(wfs[i].experts - wfs[i].draft_experts, 0);
+                } else {
+                    facts[i].expert_floor =
+                        cfg_.weights_disk_tier ? expert_vram_floor_disk(wfs[i], eff_room)
+                                               : expert_vram_floor(wfs[i], eff_room);
+                }
+            }
+        };
+        refresh_expert_floors(/*draft_hosted=*/false);
         /* Capped well below overflow, so the sums it joins stay defined: a store that large is
          * refused by name in configure_kv. Under --checkpoint-slots auto the store is sized in
          * configure_kv from the memory the tables leave, and the tables leave room for the fewest
@@ -2688,7 +2753,15 @@ int Engine::plan() {
             for (size_t i = 0; i < facts.size(); ++i) {
                 RadDeviceProps props{};
                 if (rad_dev_props(ranks_[i]->device, &props) >= 0) facts[i].free = props.vram_free;
+                if (ranks_[i]->tail_device >= 0 && peer_probes[i].n_eligible > 0) {
+                    const int sh = std::max(1, tail_sharers[ranks_[i]->tail_device]);
+                    ranks_[i]->tail_vram_budget =
+                        tail_vram_budget_for(ranks_[i]->tail_device, cfg_,
+                                             peer_probes[i].max_embd, peer_probes[i].max_ff, sh);
+                    peer_budget[i] = ranks_[i]->tail_vram_budget;
+                }
             }
+            refresh_expert_floors(/*draft_hosted=*/false);
             decide("vram claim", humanb(grant.common),
                    fmt("granted by the fleet: needs %s, could use %s", humanb(ask.need).c_str(),
                        humanb(ask.want).c_str()));
@@ -2740,18 +2813,7 @@ int Engine::plan() {
                  * against that room with the drafter out of the plane the card places. */
                 const int64_t add = align_up(draft_max, MiB) / MiB;
                 cfg_.host_pool_mib += add;
-                for (size_t i = 0; i < facts.size(); ++i) {
-                    int64_t room = cfg_.host_pool_mib * MiB;
-                    if (cfg_.weights_disk_tier)
-                        room -= file_stage_reserve(wfs[i].layer_unit_max, wfs[i].routed);
-                    const int64_t eff_room =
-                        std::max<int64_t>(room - align_up(wfs[i].draft_experts, MiB), 0);
-                    facts[i].expert_floor =
-                        cfg_.weights_disk_tier
-                            ? expert_vram_floor_draft_hosted_disk(wfs[i], eff_room)
-                            : expert_vram_floor_draft_hosted(wfs[i], eff_room);
-                    facts[i].experts = std::max<int64_t>(wfs[i].experts - wfs[i].draft_experts, 0);
-                }
+                refresh_expert_floors(/*draft_hosted=*/true);
                 RAD_INFO("placement: --draft-expert-placement host pins %s of drafter experts a "
                          "rank in the host pool; --host-pool-mib grows by %lld to hold them, and "
                          "the card places only the trunk's experts",
@@ -3082,6 +3144,10 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+        if (ri < peer_budget.size() && peer_budget[ri] > 0) {
+            in.peer_vram_bytes = peer_budget[ri];
+            in.peer_layers = &peer_probes[ri].layers;
+        }
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)
@@ -3094,9 +3160,12 @@ int Engine::plan() {
                    r->plan.strategy_why.empty() ? std::string("as asked") : r->plan.strategy_why);
             const int64_t host = r->plan.totals.bytes[(int)Tier::HostPinned] +
                                  r->plan.totals.bytes[(int)Tier::HostPageable];
+            const int64_t peer_b = r->plan.totals.bytes[(int)Tier::PeerVRAM];
             decide("weights by tier",
-                   fmt("VRAM %s, host pool %s, container on disk %s, mapped %s (rank 0)",
-                       humanb(r->plan.totals.bytes[(int)Tier::VRAM]).c_str(), humanb(host).c_str(),
+                   fmt("VRAM %s%s, host pool %s, container on disk %s, mapped %s (rank 0)",
+                       humanb(r->plan.totals.bytes[(int)Tier::VRAM]).c_str(),
+                       peer_b > 0 ? fmt(", peer VRAM %s", humanb(peer_b).c_str()).c_str() : "",
+                       humanb(host).c_str(),
                        humanb(r->plan.totals.bytes[(int)Tier::SSD]).c_str(),
                        humanb(r->plan.totals.bytes[(int)Tier::Mapped]).c_str()),
                    r->plan.forced_host_used > 0
@@ -3248,11 +3317,16 @@ void Engine::seal_base_weights() {
      * normal parking copies. The mover refills weights at their current residency on return.
      * A future in-place weight merge must opt its modified weights out of owner refill: dirty
      * invalidation alone cannot preserve a value that differs from the container. */
-    for (auto& r : ranks_)
+    for (auto& r : ranks_) {
         if (char* base = static_cast<char*>(r->pools.weights().base())) {
             dev_page_seal(base);
             if (file_) dev_page_refilled(base);
         }
+        if (char* pbase = static_cast<char*>(r->peer_slab.base())) {
+            dev_page_seal(pbase);
+            if (file_) dev_page_refilled(pbase);
+        }
+    }
 }
 
 int Engine::start() {
@@ -3377,11 +3451,62 @@ int Engine::start() {
         r->device = devs[i];
         ranks_.push_back(std::move(r));
     }
+    if (!cfg_.gpu_tail.empty()) {
+        if (device_is_host()) {
+            RAD_ERR("gpu tail: --gpu-tail is not supported on the host backend");
+            return RAD_E_UNSUPPORTED;
+        }
+        /* Fail fast before claiming cards, planning, or loading weights if the active device
+         * backend does not support hardware AQL DMA signals (rad_event_dma). */
+        if (rad_event_dma(nullptr, nullptr, nullptr) == RAD_E_UNSUPPORTED) {
+            RAD_ERR("gpu tail: --gpu-tail requires the AQL device backend (rad_event_dma "
+                    "unsupported on '%s' backend)", device_backend_name());
+            return RAD_E_UNSUPPORTED;
+        }
+        const int n_dev = rad_dev_count();
+        if (n_dev < 0) return n_dev;
+        std::map<int, int> tail_sharers;
+        for (int i = 0; i < cfg_.tp; ++i) {
+            const int td = tail_device_of(cfg_.gpu_tail, i);
+            if (td < 0) {
+                RAD_ERR("gpu tail: --gpu-tail '%s' has no valid device ordinal for rank %d "
+                        "(pass one ordinal shared by every rank or a comma list of %d ordinals)",
+                        cfg_.gpu_tail.c_str(), i, cfg_.tp);
+                return RAD_E_INVAL;
+            }
+            if (td >= n_dev) {
+                RAD_ERR("gpu tail: --gpu-tail device %d for rank %d is out of range (0..%d)",
+                        td, i, n_dev - 1);
+                return RAD_E_INVAL;
+            }
+            for (int j = 0; j < cfg_.tp; ++j) {
+                if (devs[j] == td) {
+                    RAD_ERR("gpu tail: card %d is already rank %d's serving device; --gpu-tail "
+                            "must name an off-rank GPU", td, j);
+                    return RAD_E_INVAL;
+                }
+            }
+            RadDeviceProps tp{};
+            if (const int st = rad_dev_props(td, &tp); st < 0 || tp.vram_bytes <= 0) {
+                RAD_ERR("gpu tail: card %d is unusable: %s", td, rad_dev_last_error());
+                return st < 0 ? st : RAD_E_UNSUPPORTED;
+            }
+            ranks_[(size_t)i]->tail_device = td;
+            tail_sharers[td]++;
+        }
+        for (int i = 0; i < cfg_.tp; ++i) {
+            const int td = ranks_[(size_t)i]->tail_device;
+            ranks_[(size_t)i]->tail_vram_budget =
+                tail_vram_budget_for(td, cfg_, 0, 0, std::max(1, tail_sharers[td]));
+        }
+    }
     /* A single-rank engine can occupy wave slots on one of a peer engine's collective cards.
-     * Claim every engine's cards before it creates any work on them. The backend records the
-     * claim before draining outstanding work, so teardown also releases it on a drain failure. */
+     * Claim every engine's cards (rank + tail) before it creates any work on them. The backend
+     * records the claim before draining outstanding work, so teardown also releases it on a drain
+     * failure. */
+    claimed_cards_ = all_devices();
     cards_claimed_ = true;
-    const int cs = rad_dev_cards_claim(devs.data(), cfg_.tp, 1);
+    const int cs = rad_dev_cards_claim(claimed_cards_.data(), (int)claimed_cards_.size(), 1);
     if (cs < 0) {
         RAD_ERR("device: the ranks' cards could not be claimed: %s", rad_strerror(cs));
         return cs;
@@ -3515,7 +3640,7 @@ int Engine::start() {
      * step_state_init() so fresh model bring-up's host-pinned KFD maps/unmaps and GPU upload
      * blits never collide with or CWSR-preempt a co-resident model's active compute kernels. */
     {
-        TpCardPause pause(rank_devices());
+        TpCardPause pause(all_devices());
         RAD_TRY(load_weights());
     }
     // The width of an all-gather must agree even on heterogeneous devices.
@@ -3697,6 +3822,41 @@ int Engine::start() {
                 const int n = r->mover.pool_extents(lo, hi, kXpMaxPools);
                 if (n > 0) r->ctx.ct_open(lo, hi, n);
             }
+    }
+    /* Off-rank GPU expert tail (core/runtime/gputail.h): attaches behind ExpertTail whenever a
+     * rank placed routed experts on static Tier::PeerVRAM. Must open cleanly before the first step
+     * so rank GEMMs never dereference a peer-VRAM pointer. */
+    {
+        const char* chk_env = getenv("RADIANCE_GPU_TAIL_CHECK");
+        const bool gt_check = chk_env && atoi(chk_env) > 0;
+        auto gt_group_dead = std::make_shared<std::atomic<int>>(0);
+        for (auto& r : ranks_) {
+            if (r->tail_device < 0 || r->peer_slab.total_bytes() <= 0) continue;
+            RAD_TRY(rad_dev_set(r->device));
+            GpuTailConfig gc{};
+            gc.rank           = r->index;
+            gc.world_size     = cfg_.tp;
+            gc.owner          = owner_;
+            gc.model_name     = cfg_.served_model_name;
+            gc.rank_device    = r->device;
+            gc.tail_device    = r->tail_device;
+            gc.rank_stream    = r->ctx.stream();
+            gc.program        = &r->program;
+            gc.plan           = &r->plan;
+            gc.peer_slab      = &r->peer_slab;
+            gc.base_registry  = reg_.get();
+            gc.plugin_options = plugin_options_;
+            gc.group_dead     = gt_group_dead;
+            gc.check          = gt_check;
+            std::unique_ptr<ExpertTail> tail = make_gpu_tail(gc);
+            if (!tail) {
+                RAD_ERR("rank %d: gpu tail on card %d failed to open while %s of experts are "
+                        "placed on Tier::PeerVRAM", r->index, r->tail_device,
+                        humanb(r->peer_slab.total_bytes()).c_str());
+                return RAD_E_DEVICE;
+            }
+            r->ctx.tail_attach(std::move(tail));
+        }
     }
     (void)rad_dev_set(ranks_[0]->device);
 

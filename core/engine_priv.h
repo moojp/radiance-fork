@@ -24,6 +24,7 @@
 #include "place/stager.h"
 #include "place/xstats.h"
 #include "runtime/ctx.h"
+#include "runtime/gputail.h"
 #include "sample/sampler.h"
 #include "sched/advance.h"
 
@@ -34,6 +35,9 @@ namespace rad {
 struct Engine::Rank {
     int       index = 0;
     int       device = 0;
+    int       tail_device = -1;
+    int64_t   tail_vram_budget = 0;
+    PeerSlab  peer_slab;        /* static Tier::PeerVRAM slab on tail_device (freed after ctx) */
     Program   program;          /* declare runs once per rank: dimensions are already divided */
     /* Runtime LoRA: this rank's sites (core/lora/lora.h), the loader's map from an adapter's
      * modules to this rank's slot bytes. Empty with LoRA off. */

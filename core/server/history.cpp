@@ -265,6 +265,25 @@ History::Row History::model_row(const json& s, const json* prev, double dt) {
             put(row, "expOut", std::max(0.0, (num0(*ex, "demotions") - num0(*xp, "demotions")) / dt));
         }
     }
+    {
+        const json* gt = member(s, "gpu_tail");
+        const json* gp = member(p, "gpu_tail");
+        if (gt && gp) {
+            const double act = std::max(0.0, num0(*gt, "act_bytes") - num0(*gp, "act_bytes"));
+            put(row, "gtAct", act / dt);
+            const double passes = num0(*gt, "passes") - num0(*gp, "passes");
+            if (passes > 0) {
+                const double busy_ns = std::max(0.0, num0(*gt, "busy_ns") - num0(*gp, "busy_ns"));
+                const double wait_ns = std::max(0.0, num0(*gt, "wait_ns") - num0(*gp, "wait_ns"));
+                const double bytes   = std::max(0.0, num0(*gt, "bytes_read") - num0(*gp, "bytes_read"));
+                const double rows    = std::max(0.0, num0(*gt, "rows") - num0(*gp, "rows"));
+                put(row, "gtPass", (busy_ns / passes) / 1e6);
+                put(row, "gtWait", (wait_ns / passes) / 1e6);
+                put(row, "gtRows", rows / passes);
+                if (busy_ns > 0) put(row, "gtBw", bytes / (busy_ns * 1e-9));
+            }
+        }
+    }
     return row;
 }
 
@@ -457,10 +476,20 @@ void History::fleet_sample(const json& fleet, double t, std::string body) {
     if (const json* c = member(fleet, "cards"); c && c->is_array()) cards_ = *c;
     model_cards_.clear();
     if (const json* ms = member(fleet, "models"); ms && ms->is_array())
-        for (const json& m : *ms)
-            if (const json* on = member(m, "cards"); on && on->is_array())
-                for (const json& x : *on)
-                    if (x.is_number()) model_cards_[text(m, "id")].push_back(std::to_string(x.get<long long>()));
+        for (const json& m : *ms) {
+            const std::string mid = text(m, "id");
+            auto add = [&](const char* key) {
+                if (const json* on = member(m, key); on && on->is_array())
+                    for (const json& x : *on)
+                        if (x.is_number()) {
+                            const std::string cs = std::to_string(x.get<long long>());
+                            auto& dst = model_cards_[mid];
+                            if (std::find(dst.begin(), dst.end(), cs) == dst.end()) dst.push_back(cs);
+                        }
+            };
+            add("cards");
+            add("tail_cards");
+        }
     fleet_live_ = std::move(body);
     /* Closed models whose last sample is past the kept hour have nothing left in the window. */
     for (auto it = models_.begin(); it != models_.end();) {

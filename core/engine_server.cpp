@@ -165,15 +165,18 @@ int Engine::run_server() {
      * runtime (properties, device switch, free-memory query, peer walk) and also opens the counter
      * dev_vram_used reads. */
     std::vector<server::CardStat> card_facts;
-    for (const auto& r : ranks_) {
+    auto add_card_fact = [&](int dev) {
+        for (const auto& f : card_facts) if (f.index == dev) return;
         RadDeviceProps pr{};
-        if (rad_dev_props(r->device, &pr) < 0) continue;
+        if (rad_dev_props(dev, &pr) < 0) return;
         server::CardStat c;
-        c.index      = r->device;
+        c.index      = dev;
         c.name       = pr.name;
         c.vram_total = pr.vram_bytes;
         card_facts.push_back(std::move(c));
-    }
+    };
+    for (const auto& r : ranks_) add_card_fact(r->device);
+    for (int td : tail_devices()) add_card_fact(td);
     server::LiveView::Source snap = [this, &sched_bridge, card_facts](server::LiveSnapshot& s) {
         server::snapshot_from(sched_bridge.metrics(), &s);
         s.model = meta_.name && *meta_.name ? meta_.name : "radiance";
@@ -231,7 +234,8 @@ int Engine::run_server() {
                     s.experts.total_bytes += mu.bytes;
                     if (mu.movable) s.experts.movable++;
                     s.experts.layer_units[(size_t)mu.layer]++;
-                    if (t == Tier::VRAM) s.experts.layer_resident[(size_t)mu.layer]++;
+                    if (t == Tier::VRAM || t == Tier::PeerVRAM)
+                        s.experts.layer_resident[(size_t)mu.layer]++;
                 }
                 s.experts.promotions   = (int64_t)ms.promotions;
                 s.experts.demotions    = (int64_t)ms.demotions;
@@ -377,6 +381,28 @@ int Engine::run_server() {
             if (s.link.kv_streaming)
                 s.link.kv_stream_bytes =
                     (int64_t)ranks_[0]->kv.stream_stats().bytes_in * (int64_t)ranks_.size();
+            s.gpu_tail = {};
+            for (const auto& rk : ranks_) {
+                const TailMetrics gt = rk->ctx.tail_snapshot();
+                if (!gt.on) continue;
+                if (!s.gpu_tail.present) {
+                    s.gpu_tail.present = true;
+                    s.gpu_tail.dev     = gt.dev;
+                    s.gpu_tail.arch    = gt.arch;
+                }
+                s.gpu_tail.experts     += gt.experts;
+                s.gpu_tail.slab_bytes  += gt.slab_bytes;
+                s.gpu_tail.passes      += gt.passes;
+                s.gpu_tail.expert_runs += gt.expert_runs;
+                s.gpu_tail.rows        += gt.rows;
+                s.gpu_tail.pads        += gt.pads;
+                s.gpu_tail.empty       += gt.empty;
+                s.gpu_tail.failed      += gt.failed;
+                s.gpu_tail.bytes_read  += gt.bytes_read;
+                s.gpu_tail.act_bytes   += gt.act_bytes;
+                s.gpu_tail.busy_ns     += gt.busy_ns;
+                s.gpu_tail.wait_ns     += gt.wait_ns;
+            }
         }
     };
 
@@ -384,6 +410,31 @@ int Engine::run_server() {
     d.sched = &sched_bridge;
     d.background = &background_jobs_;
     d.front = front_;
+    bool any_tail = false;
+    for (const auto& rk : ranks_) if (rk->ctx.tail_on()) { any_tail = true; break; }
+    if (any_tail) {
+        d.gpu_tail_stats = [this] {
+            server::GpuTailCounters c;
+            for (const auto& rk : ranks_) {
+                const TailMetrics gt = rk->ctx.tail_snapshot();
+                if (!gt.on) continue;
+                c.on = true;
+                c.experts     += gt.experts;
+                c.slab_bytes  += gt.slab_bytes;
+                c.passes      += (int64_t)gt.passes;
+                c.expert_runs += (int64_t)gt.expert_runs;
+                c.rows        += (int64_t)gt.rows;
+                c.pads        += (int64_t)gt.pads;
+                c.empty       += (int64_t)gt.empty;
+                c.failed      += (int64_t)gt.failed;
+                c.bytes_read  += (int64_t)gt.bytes_read;
+                c.act_bytes   += (int64_t)gt.act_bytes;
+                c.busy_ns     += (int64_t)gt.busy_ns;
+                c.wait_ns     += (int64_t)gt.wait_ns;
+            }
+            return c;
+        };
+    }
     /* Disaggregated prefill (docs/DISAGG.md): either end only with the tiers' transfer on, which
      * is what gives the engine a parcel layout. */
     if (!gen_ && parcel_layout_.valid() &&

@@ -241,6 +241,8 @@ public:
      * serving cards' power-management files (hardware_facts). */
     std::string diagnostics_json() const;
     bool startup_report_printed() const { return report_printed_; }
+    /* Unique off-rank GPU tail cards used by this engine (for fleet accounting). */
+    std::vector<int> tail_devices() const;
     /* The cards an engine or fleet may run on (discrete before integrated). With `all_arches`
      * false (the default, used by Engine::start), restricts to one architecture chosen by `prefer`
      * or the first kept card. With `all_arches` true, enumerates all readable cards (discrete and
@@ -506,6 +508,7 @@ private:
      * to the destructor (rad_engine_claim); -1 while none is held. */
     int slot_base_ = -1;
     bool cards_claimed_ = false;    /* rad_dev_cards_claim, balanced during teardown */
+    std::vector<int> claimed_cards_;
 
     /* RadModelMeta holds bare char*, so the strings behind its key/value table must outlive
      * every declare. */
@@ -820,6 +823,7 @@ private:
     void                          issue_planned_copy(TierPump& P);
     int                           release_deferred_quietly();
     std::vector<int>              rank_devices() const;   /* each rank's card, in rank order */
+    std::vector<int>              all_devices() const;    /* rank_devices + unique tail_devices */
     server::Server*               srv_ = nullptr;   /* run_server's, guarded by srv_mu_ */
     mutable std::mutex            srv_mu_;
     std::condition_variable       srv_cv_;
