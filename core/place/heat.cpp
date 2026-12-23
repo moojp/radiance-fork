@@ -381,8 +381,9 @@ void HeatEngine::set_place(int32_t unit) {
     rank_as_[p] = busy_[u] ? 0u
         : vram ? ((!movable_[u] && !evictable_[u]) || pinned_[u] ? 0u : 2u)
         : (movable_[u] ? 1u : 0u);
-    routed_as_[p] = vram ? 2u : 1u;
-    miss_bytes_[p] = vram ? 0 : bytes_[u];
+    const bool accel = vram || tier_[u] == Tier::PeerVRAM;
+    routed_as_[p] = accel ? 2u : 1u;
+    miss_bytes_[p] = accel ? 0 : bytes_[u];
 }
 
 void HeatEngine::end_rebuild(size_t slot) {

@@ -30,6 +30,7 @@ const char* tier_name(Tier t) {
         case Tier::HostPageable: return "pageable";
         case Tier::SSD:          return "ssd";
         case Tier::Mapped:       return "mapped";
+        case Tier::PeerVRAM:     return "peer_vram";
     }
     return "?";
 }
@@ -789,6 +790,17 @@ int Planner::assign_expert_tiered(Plan* p) {
         for (SlabClass& sc : p->classes) sc.n_shadow = 0;
         p->unfit = unfit_before;
         fall = HostFall{host_spent, p->host_budget, ssd_};
+        int64_t peer_used = 0;
+        const int64_t peer_cap = p->peer_budget;
+        auto peer_ok = [&](const MoveUnit& mu) -> bool {
+            if (peer_cap <= 0 || mu.layer < 0 || mu.expert < 0) return false;
+            if (in_.peer_layers && !in_.peer_layers->empty()) {
+                if ((size_t)mu.layer >= in_.peer_layers->size() ||
+                    !(*in_.peer_layers)[(size_t)mu.layer])
+                    return false;
+            }
+            return peer_used + mu.slot_bytes <= peer_cap;
+        };
         rc = RAD_OK;
 
         const bool copyless = in_.config && in_.config->copyless_residents;
@@ -806,6 +818,16 @@ int Planner::assign_expert_tiered(Plan* p) {
                 /* Only movable units are touched by heat; under Config::deterministic none are,
                  * so this resident set holds for the whole run. */
                 mu.movable = p->dynamic;
+                continue;
+            }
+            /* Static off-rank GPU tail: spillover routed experts on eligible layers live in
+             * PeerSlab on the tail GPU (non-movable, zero core-paging special cases). */
+            if (peer_ok(mu)) {
+                peer_used += mu.slot_bytes;
+                mu.tier = Tier::PeerVRAM;
+                mu.site = Site::Device;
+                mu.reason = "off-rank GPU tail (static peer VRAM)";
+                mu.movable = false;
                 continue;
             }
             if (!fall.place(mu, host_kernel(mu), &mu.reason)) {
@@ -848,13 +870,17 @@ int Planner::assign_expert_tiered(Plan* p) {
                 }
             }
 
-        /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots. */
+        /* Slots used per class, which sizes the spares. A static plan reserves no shadow slots.
+         * When every off-card unit landed in static Tier::PeerVRAM (zero HostPinned/SSD units),
+         * heat cannot swap anything in, so skip shadow slots. */
         std::vector<int64_t> resident(p->classes.size(), 0), staged(p->classes.size(), 0),
             on_disk(p->classes.size(), 0);
+        bool any_host_or_ssd = false;
         for (const MoveUnit& mu : p->units) {
             if (mu.slab_class < 0) continue;
             if (mu.movable && mu.tier == Tier::VRAM) ++resident[(size_t)mu.slab_class];
             if (mu.tier == Tier::SSD) ++on_disk[(size_t)mu.slab_class];
+            if (mu.tier == Tier::HostPinned || mu.tier == Tier::SSD) any_host_or_ssd = true;
             /* The staging ring is slab memory too. finish() sizes it from the staged units,
              * known only after the fill, so it is reserved the same two-pass way as the shadow
              * slots. Routed file-tier units are excluded; the file stager has its own buffers. */
@@ -869,9 +895,10 @@ int Planner::assign_expert_tiered(Plan* p) {
          * Bounded by the class's residents so the two-pass fill converges — a later pass
          * with fewer residents reserves fewer — and charged to the weights budget through
          * k.spare like any shadow slot. */
+        const bool peer_only_spill = (peer_used > 0 && !any_host_or_ssd);
         for (size_t c = 0; c < p->classes.size(); ++c) {
             const int64_t ring = std::min<int64_t>(RAD_PLACE_STAGE_RING, staged[c]);
-            const int64_t shadow = (p->dynamic && resident[c] > 0)
+            const int64_t shadow = (p->dynamic && resident[c] > 0 && !peer_only_spill)
                 ? std::min<int64_t>(RAD_PLACE_SHADOW_SLOTS, std::max<int64_t>(1, resident[c] / 4))
                 : 0;
             const int64_t hot = (p->dynamic && on_disk[c] > 0 && resident[c] > 0)
@@ -1064,11 +1091,14 @@ void Planner::finish(const Program& prog, Plan* p) {
         int n_expert_classes = 0;
         bool stage_ok = true;
         bool any_offloaded = false;
+        for (const MoveUnit& mu : p->units) {
+            if (mu.slab_class < 0 || p->classes[(size_t)mu.slab_class].kind != 2) continue;
+            if (mu.tier == Tier::HostPinned || mu.tier == Tier::SSD) any_offloaded = true;
+        }
         for (const SlabClass& sc : p->classes) {
             if (sc.kind != 2) continue;
             ++n_expert_classes;
             if (sc.n_stage > 0) stage_ok = false;
-            if (sc.n_slots < sc.n_units) any_offloaded = true;
         }
         if (n_expert_classes == 2 && stage_ok && any_offloaded) {
             for (SlabClass& sc : p->classes) sc.pooled = (sc.kind == 2);
@@ -1330,6 +1360,7 @@ int Planner::plan(Plan* out) {
 
     const Budgets b = Budgets::from(cfg);
     out->vram_budget = b.vram_weights;
+    out->peer_budget = std::max<int64_t>(0, in_.peer_vram_bytes);
     out->host_budget = b.host_pool;
     ssd_ = b.ssd;
 
@@ -1492,6 +1523,10 @@ std::string Plan::report(const Program& prog) const {
     s += fmt("  vram weights  %12s  %12s\n",
              vram_budget > 0 ? humanb(vram_budget).c_str() : "uncapped",
              humanb(totals.bytes[(int)Tier::VRAM]).c_str());
+    if (peer_budget > 0 || totals.bytes[(int)Tier::PeerVRAM])
+        s += fmt("  peer vram     %12s  %12s\n",
+                 peer_budget > 0 ? humanb(peer_budget).c_str() : "-",
+                 humanb(totals.bytes[(int)Tier::PeerVRAM]).c_str());
     s += fmt("  host pinned   %12s  %12s\n",
              host_budget > 0 ? humanb(host_budget).c_str() : "none",
              humanb(totals.bytes[(int)Tier::HostPinned] - forced_host_used).c_str());
