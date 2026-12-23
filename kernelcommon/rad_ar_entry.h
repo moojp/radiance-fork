@@ -2440,7 +2440,8 @@ extern "C" int RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank)(const RadArgs* a, R
     const long long M = x->shape[0], K = x->shape[1];
     if (M < 1 || K < 1 || M * K > in->max_numel) return RAD_E_SHAPE;
     const long long grp = RAD_AR_FN(geti_or)(a, "group", RAD_AR_SYM(I8_GROUP_WIDE));
-    if (grp != RAD_AR_SYM(I8_GROUP_WIDE) || K % grp) return RAD_E_SHAPE;
+    if ((grp != RAD_AR_SYM(I8_GROUP) && grp != RAD_AR_SYM(I8_GROUP_WIDE)) || K % grp)
+        return RAD_E_SHAPE;
     const long long nkb = K / grp;
     if (RAD_AR_FN(numel)(w) != K) return RAD_E_SHAPE;
     if (w->dtype != RAD_F32 && w->dtype != RAD_BF16) return RAD_E_DTYPE;
@@ -3604,6 +3605,7 @@ extern "C" int RAD_AR_FN(ar_init_windows)(RadInitFn init) {
 }
 
 extern "C" int RAD_AR_FN(rad_ar_wres_write_4rank)(const RadArgs*, RadStream);
+extern "C" int RAD_AR_FN(rad_ar_wres_write_read_had_quant_i8g_4rank)(const RadArgs*, RadStream);
 extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
     if (!RAD_AR_FN(ar_init_windows)(init)) return 1;
     return launch == RAD_AR_FN(rad_ar_oneshot_2rank_exact) ||
@@ -3614,6 +3616,7 @@ extern "C" int RAD_AR_FN(ar_row_decl_ok)(RadInitFn init, RadLaunchFn launch) {
            launch == RAD_AR_FN(rad_ar_oneshot_4rank_exact) ||
            launch == RAD_AR_FN(rad_ar_twoshot_4rank_exact) ||
            launch == RAD_AR_FN(rad_ar_wres_write_4rank) ||
+           launch == RAD_AR_FN(rad_ar_wres_write_read_had_quant_i8g_4rank) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_quant_fp8) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g) ||
            launch == RAD_AR_FN(rad_ar_rmsnorm_had_quant_i8g_4rank) ||

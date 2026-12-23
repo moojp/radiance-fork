@@ -364,7 +364,8 @@ struct NemoChonkMoe {
     int64_t           fc1_qfp8_rows = 0;
     NormQuantPair     ln_nq{};
     ActQ              ln_act{};
-    rad_op            op_ar_ln = 0, op_ar_gather_ln = 0;
+    rad_op            op_ar_ln = 0, op_ar_gather_ln = 0, op_ln_ar = 0;
+    int64_t           ar_ln_max = 0;
     NemoChonkRelu2Mlp shared{};
     MoeQ              moe{};
     rad_op            op_add = 0, op_shared_ar = 0, op_trunk_ar = 0;
@@ -787,7 +788,9 @@ struct NemoChonkMoe {
         const char* fc2_src = nm.ckpt("%s.routed_expert_up_proj.weight", pre);
         if (!fc2.mapped) RAD_ARCH_TRY(fc2.probe(b, nm, g, lat_out, { fc2_src }));
         const bool ln_bf16 = cfg.ln_probed && !fc2.probed_i8;
-        const bool fuse_ar_ln = !ln_bf16 && g.world == 2 && w.ln.q8_fed && w.ln.q8_rot &&
+        const bool fuse_ar_ln = !ln_bf16 &&
+                                (g.world == 2 || (g.world == 4 && g.wire_exact && s.latent <= 28672)) &&
+                                w.ln.q8_fed && w.ln.q8_rot &&
                                 w.ln.cq() && w.ln.cs() && (s.latent % w.ln.cg() == 0) &&
                                 rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
         if (fuse_ar_ln) ms.cfg.no_reduce = 1;
@@ -805,6 +808,8 @@ struct NemoChonkMoe {
          * the hidden width (§4.3). */
         op_ar_ln = 0;
         op_ar_gather_ln = 0;
+        op_ln_ar = 0;
+        ar_ln_max = 0;
         {
             const char* nn = nm.f("blk.%d.ffn_latent_norm.weight", l);
             RAD_ARCH_TRY(map_copy(b, nn, nm.ckpt("%s.routed_expert_norm.weight", pre)));
@@ -813,7 +818,7 @@ struct NemoChonkMoe {
             if (!w_lnorm) return RAD_E_INVAL;
             if (fuse_ar_ln) {
                 const int64_t gmax = std::min<int64_t>(pass_rows(g, cfg), 64);
-                if (rad_op_declared(b, "ar_gather_rmsnorm_had_quant_i8g") != 0) {
+                if (g.world == 2 && rad_op_declared(b, "ar_gather_rmsnorm_had_quant_i8g") != 0) {
                     const rad_buf idx_buf = moe.scatter_inv ? w.moe.inv : w.moe.sorted;
                     const RadParam gps[] = {
                         RAD_RANGE("M", 1, gmax),
@@ -839,14 +844,18 @@ struct NemoChonkMoe {
                     }
                 }
                 if (!op_ar_gather_ln || gmax < g.max_tok) {
+                    /* At TP4, use the fused 4-rank one-shot kernel on small decode/verify
+                     * batches (T <= 64); prefill chunks (T > 64) keep twoshot_coded all_reduce. */
+                    ar_ln_max = (g.world == 4) ? std::min<int64_t>(g.max_tok, 64) : g.max_tok;
                     const RadParam lps[] = {
-                        RAD_RANGE("M", 1, g.max_tok),
+                        RAD_RANGE("M", 1, ar_ln_max),
                         RAD_INT("n", s.latent),
                         RAD_F64("eps", s.eps),
                         RAD_INT("group", w.ln.cg()),
                         RAD_INT("world_size", g.world),
                         RAD_STR("dtype", "bf16"),
                         RAD_F64("wadd", 0.0),
+                        RAD_INT("wire", 0),
                         RAD_INT("overlap", 1),
                     };
                     const int nlp = (int)(sizeof lps / sizeof lps[0]) - (cfg.overlap_lane ? 0 : 1);
@@ -854,6 +863,14 @@ struct NemoChonkMoe {
                                                  lps, nlp, &w_lnorm, 1),
                                   { w.lat.x }, { w.ln.cq(), w.ln.cs(), w.ln.x, w.lat.x });
                     if (!op_ar_ln) return RAD_E_INVAL;
+                }
+                if (g.world == 4 && g.max_tok > ar_ln_max) {
+                    op_ln_ar = decl_all_reduce(b, g, w.lat.x);
+                    if (!op_ln_ar) return RAD_E_INVAL;
+                    Geom gn = g;
+                    gn.eps = s.eps;
+                    ln_act = w.ln;
+                    RAD_ARCH_TRY(ln_nq.declare(b, gn, w_lnorm, w.lat.x, ln_act, s.latent));
                 }
             } else {
                 Geom gn = g;
@@ -957,11 +974,13 @@ struct NemoChonkMoe {
                         brows(w.ln.cs(), T),
                         fc2_write_x_ ? brows(w.ln.x, T) : RAD_NONE,
                         RAD_NONE);
-        } else if (op_ar_ln) {
+        } else if (op_ar_ln && T <= ar_ln_max) {
             RAD_ISSUE_N(c, op_ar_ln, T, brows(w.lat.x, T), RAD_NONE, RAD_W(w_lnorm),
                         brows(w.ln.cq(), T), brows(w.ln.cs(), T),
                         fc2_write_x_ ? brows(w.ln.x, T) : RAD_NONE);
         } else {
+            if (op_ln_ar)
+                RAD_ISSUE_N(c, op_ln_ar, T * s.latent, brows(w.lat.x, T), RAD_NONE);
             ln_nq.step(c, T, w_lnorm, w.lat.x, ln_act);
         }
     }

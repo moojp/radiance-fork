@@ -5698,7 +5698,8 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
     if (gate && !gate_ctr) return -1;
     if (rank < 0 || rank >= WS) return -1;
     if (M <= 0 || n <= 0) return -2;
-    if (group != 2 * (int)kGroup) return -12;
+    if (group != (int)kGroup && group != 2 * (int)kGroup) return -12;
+    const bool wide = (group == 2 * (int)kGroup);
     if (n % group) return -3;
     if ((size_t)n * sizeof(uint16_t) > 56 * 1024) return -6;
     if ((long)M * n / 8 > slot_stride16) return -7;
@@ -5764,18 +5765,23 @@ extern "C" int r4d_ar_rmsnorm_had_quant_i8g_4rank(
 
     const int thr = (n == 2048) ? 256 : r4d_act_threads(M, n);
     const size_t lds_bytes = (size_t)n * sizeof(uint16_t);
-#define R4D_ARH4_LAUNCH(WF, RS, T, CH)                                                             \
-    R4D_EMIT((hipStream_t)stream, (ar_rmsnorm_had_quant_i8g_wide_kernel<WF, RS, T, 2u, WS, CH>),   \
+#define R4D_ARH4_LAUNCH(WF, RS, T, SUB, CH)                                                        \
+    R4D_EMIT((hipStream_t)stream, (ar_rmsnorm_had_quant_i8g_wide_kernel<WF, RS, T, SUB, WS, CH>),  \
              dim3((uint32_t)nb), dim3(T), lds_bytes, K)
-#define R4D_ARH4_C(WF, RS, T)                                                                      \
-    do { if (chain) R4D_ARH4_LAUNCH(WF, RS, T, r4dchain);                                          \
-         else       R4D_ARH4_LAUNCH(WF, RS, T, R4dUnchained); } while (0)
-#define R4D_ARH4_T(WF, RS)                                                                         \
-    do { if (thr == 256)      R4D_ARH4_C(WF, RS, 256);                                             \
-         else if (thr == 512) R4D_ARH4_C(WF, RS, 512);                                             \
-         else                 R4D_ARH4_C(WF, RS, 1024); } while (0)
-    if (w_f32) { if (res) R4D_ARH4_T(true, true);  else R4D_ARH4_T(true, false); }
-    else       { if (res) R4D_ARH4_T(false, true); else R4D_ARH4_T(false, false); }
+#define R4D_ARH4_C(WF, RS, T, SUB)                                                                 \
+    do { if (chain) R4D_ARH4_LAUNCH(WF, RS, T, SUB, r4dchain);                                     \
+         else       R4D_ARH4_LAUNCH(WF, RS, T, SUB, R4dUnchained); } while (0)
+#define R4D_ARH4_T(WF, RS, SUB)                                                                    \
+    do { if (thr == 256)      R4D_ARH4_C(WF, RS, 256, SUB);                                        \
+         else if (thr == 512) R4D_ARH4_C(WF, RS, 512, SUB);                                        \
+         else                 R4D_ARH4_C(WF, RS, 1024, SUB); } while (0)
+    if (wide) {
+        if (w_f32) { if (res) R4D_ARH4_T(true, true, 2u);  else R4D_ARH4_T(true, false, 2u); }
+        else       { if (res) R4D_ARH4_T(false, true, 2u); else R4D_ARH4_T(false, false, 2u); }
+    } else {
+        if (w_f32) { if (res) R4D_ARH4_T(true, true, 1u);  else R4D_ARH4_T(true, false, 1u); }
+        else       { if (res) R4D_ARH4_T(false, true, 1u); else R4D_ARH4_T(false, false, 1u); }
+    }
 #undef R4D_ARH4_T
 #undef R4D_ARH4_C
 #undef R4D_ARH4_LAUNCH

@@ -49,3 +49,16 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
     long stage, long gate, long gate_ctr,
     int ports, int group, int chain, int coded,
     long stream);
+
+extern "C" int r4d_ar_wres_4rank_bf16_add_inplace(void* u, const void* u2, long n_elem,
+                                                  long stream);
+
+extern "C" int r4d_wres_write_read_had_quant_i8g_local_4rank(const R4dArWresI8gArgs* args,
+                                                             int ports, int group, int chain,
+                                                             long stream);
+
+extern "C" int r4d_ar_wres_write_read_had_quant_i8g_4rank(
+    const R4dArWresI8gArgs* args, const long* peer_scratch, const long* peer_flags,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16, int rank, int nblocks,
+    int drain, int acq, int pub, int ports, int group, int chain,
+    long gate, long gate_ctr, long stream);

@@ -1692,12 +1692,12 @@ TEST(mistrallarge5_tp4_shards_group128_fc2) {
             CHECK_EQ(lay.moe.fc2.a_col_off, (int64_t)rank * 384);
             CHECK_EQ(lay.moe.op_shared_ar, (rad_op)0);
             CHECK(lay.moe.needs_reduce());
-            CHECK_EQ(lay.moe.op_ar_ln, (rad_op)0);
-            CHECK_EQ(lay.ffn_junc.op_arw, (rad_op)0);
+            CHECK(lay.moe.op_ar_ln != 0);
+            CHECK(lay.ffn_junc.op_arw != 0);
             ++n_moe_checked;
         }
         CHECK_EQ(n_moe_checked, 2);
-        CHECK(!m.dual_lane);
+        CHECK(m.dual_lane);
     }
 }
 
