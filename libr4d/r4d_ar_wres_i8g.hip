@@ -1441,7 +1441,9 @@ __global__ __launch_bounds__(THR) void ar_wres_i8g_reg_kernel(ArwiKargs K_arg) {
 }
 
 /* =================================================== Path 2A: Direct-in-Register Coded Staged */
-/* Zero-dynamic-LDS row-staged lossless coded prefill path (P2P, n <= 4096, n % 256 == 0).
+/* Zero-dynamic-LDS row-staged lossless coded prefill path (n <= 4096, n % 256 == 0).
+ * On a host mailbox the passes past the register cache decode from the VRAM mirror the check
+ * filled (r4d_arc2_sum_keep), so the link is read once.
  * Launches rpar * (n / 256) waves (0% idle waves) across S = 1, 4, 8, or 16 stages in a single
  * pipelined push(j) -> publish(j) -> fold(j - 1) loop, caching decoded peer scratch in registers
  * during the push check to eliminate redundant uncached VRAM reads, overlapping u and non-temporal
@@ -1451,7 +1453,7 @@ __global__ __launch_bounds__(1024) void ar_wres_i8g_coded_direct_kernel(ArwiKarg
     (void)K_arg;
     {
         const ArwiKarg Kw = arwi_karg();
-        r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
+        if (!Kw->stage) r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
     }
     if (CH::on) r4d_chain_wait();
 
@@ -1564,6 +1566,7 @@ __global__ __launch_bounds__(1024) void ar_wres_i8g_coded_direct_kernel(ArwiKarg
                 const int n16 = Kw->A.M * wpr;
                 const R4dArc2 ms =
                     r4d_arc2_at(Kw->my_base + (size_t)slot * Kw->slot_stride16, n16);
+                const long md = r4d_archk_md(Kw->stage, Kw->my_base);
                 if (tid == 0u) {
                     unsigned long long z = 0;
                     while (r4d_ar_seq_behind(__hip_atomic_load(&Kw->my_flags[v], __ATOMIC_RELAXED,
@@ -1594,11 +1597,12 @@ __global__ __launch_bounds__(1024) void ar_wres_i8g_coded_direct_kernel(ArwiKarg
                                     else                pv7 = dec;
                                 }
                             } else {
-                                hh += r4d_arc2_sum(ms, k0);
+                                hh += r4d_arc2_sum_keep(ms, k0, md);
                             }
                         }
                     }
                 });
+                if (md) __syncthreads();   /* the mirror's stores, before the fold reads them */
                 if (j == S - 1) {
                     r4d_ar_link_landed(Kw->gate, (tid == 0u) ? s_gate_word : 0LL, Kw->gate_ctr,
                                        (unsigned int)nb, tid);
@@ -1635,8 +1639,9 @@ __global__ __launch_bounds__(1024) void ar_wres_i8g_coded_direct_kernel(ArwiKarg
                             else                pv = pv7;
                         }
                     } else {
-                        const R4dArc2 ms = r4d_arc2_at(
-                            Kd->my_base + (size_t)s_slot * Kd->slot_stride16, Kd->A.M * wpr);
+                        const R4dArc2 ms =
+                            r4d_arc2_read(Kd->my_base, s_slot, Kd->slot_stride16,
+                                          Kd->A.M * wpr, Kd->stage);
                         pv = arwi_i4_to_u4(r4d_arc2_get(ms, k0));
                     }
                     if (Kd->A.ns == 3) {
@@ -1712,7 +1717,7 @@ __global__ __launch_bounds__(kCodedThreads) void ar_wres_i8g_coded_staged_kernel
     (void)K_arg;
     {
         const ArwiKarg Kw = arwi_karg();
-        r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
+        if (!Kw->stage) r4d_ar_link_wake(Kw->peer_flags, Kw->nbw);
     }
     if (CH::on) r4d_chain_wait();
     constexpr uint32_t kNW = kCodedThreads / kWave;
@@ -1803,6 +1808,7 @@ __global__ __launch_bounds__(kCodedThreads) void ar_wres_i8g_coded_staged_kernel
                 const int s0 = rj0 * wpr, e = rj1 * wpr;
                 const R4dArc2 ms =
                     r4d_arc2_at(Kw->my_base + (size_t)slot * Kw->slot_stride16, n16);
+                const long md = r4d_archk_md(Kw->stage, Kw->my_base);
                 if (tid == 0u) {
                     unsigned long long z = 0;
                     while (r4d_ar_seq_behind(__hip_atomic_load(&Kw->my_flags[v], __ATOMIC_RELAXED,
@@ -1816,8 +1822,9 @@ __global__ __launch_bounds__(kCodedThreads) void ar_wres_i8g_coded_staged_kernel
                 arwi_archk_wait(Kw->my_flags, Kw->nbw, slot, v, sq, s_ck_chk, s_ck_ok, kNW,
                                 [&](unsigned int& hh) {
                     for (int k = s0 + (int)tid; k < e; k += (int)kCodedThreads)
-                        hh += r4d_arc2_sum(ms, k - (int)lane);
+                        hh += r4d_arc2_sum_keep(ms, k - (int)lane, md);
                 });
+                if (md) __syncthreads();   /* the mirror's stores, before the fold reads them */
                 if (j == S - 1) {
                     r4d_ar_link_landed(Kw->gate, (tid == 0u) ? s_gate_word : 0LL, Kw->gate_ctr,
                                        (unsigned int)nb, tid);
@@ -1832,7 +1839,7 @@ __global__ __launch_bounds__(kCodedThreads) void ar_wres_i8g_coded_staged_kernel
                     const int wpr = Kd->A.n >> 3;
                     const int n16 = Kd->A.M * wpr;
                     const R4dArc2 ms =
-                        r4d_arc2_at(Kd->my_base + (size_t)s_slot * Kd->slot_stride16, n16);
+                        r4d_arc2_read(Kd->my_base, s_slot, Kd->slot_stride16, n16, Kd->stage);
                     const int4* const u4 = reinterpret_cast<const int4*>(Kd->A.u);
                     const int4* const u2_4 = reinterpret_cast<const int4*>(Kd->A.u2);
                     const int b_words = b_rows * wpr;
@@ -1857,7 +1864,8 @@ __global__ __launch_bounds__(kCodedThreads) void ar_wres_i8g_coded_staged_kernel
 }
 
 /* ================================================================== Path 3: Plain / Host Twin */
-/* Host-mailbox twin (stage != 0, VRAM mirror via r4d_archk_keep/moved) and uncoded fallback. */
+/* The host mailbox's uncoded messages (stage != 0, VRAM mirror via r4d_archk_keep/moved) and the
+ * uncoded fallback. */
 template <int PORTS, int SUB, uint32_t THR, bool REG_CACHE, class CH>
 __global__ __launch_bounds__(THR) void ar_wres_i8g_plain_kernel(ArwiKargs K_arg) {
     (void)K_arg;
@@ -2024,8 +2032,8 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
     const RadStream st = (RadStream)(uintptr_t)stream;
     int emit_rc = RAD_OK;
 
-    /* 1. Row-staged lossless coded prefill path (P2P, n % 256 == 0). */
-    if (coded && !stage && (wpr % 32 == 0) &&
+    /* 1. Row-staged lossless coded prefill path (n % 256 == 0), on either mailbox. */
+    if (coded && (wpr % 32 == 0) &&
         r4d_arc2_bytes(n16) <= (size_t)slot_stride16 * 16u) {
         const bool ch_c = (chain != 0 && reg_cache);
         if (reg_cache) {
@@ -2182,7 +2190,7 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
         return hipGetLastError() == hipSuccess ? 0 : -4;
     }
 
-    /* 3. Plain / host-mailbox fallback (stage != 0, n > 4096, or uncoded wide M). */
+    /* 3. Plain fallback (uncoded: stage != 0, n > 4096, or wide M). */
     const uint32_t plain_thr = (A.nkb <= 8) ? 256u : 1024u;
     const size_t plain_lds_cap = (plain_thr == 1024u) ? kMaxDynLds : kNarrowDynLds;
     int plain_batch = (int)(plain_lds_cap / ((size_t)A.n * sizeof(uint16_t)));

@@ -258,10 +258,10 @@ void r4d_ar_host_free(long p);
 // of its slots in this card's VRAM (same layout), which the reader's push check fills as it reads
 // the slot so the reduce reads VRAM instead of the link a second time (r4d_ar_seq.h).
 // Exact sum, fp32 accumulate, bf16 / fp16 / fp32 payload (dtype 0 / 1 / 2). `chain` launches the
-// chained form (r4d_chain.h). `coded` nonzero sends a bf16 message of whole 32-chunk waves as the
-// coded push (r4d_arc2_*, bit-exact) where its image fits the slot; on a host mailbox it runs
-// single-phase, reading the link once, and writes through `stage` only when `out` overlaps `inp`.
-// The register form, at one chunk a thread, does not use `stage`.
+// chained form (r4d_chain.h). A bf16 message of whole 32-chunk waves from 512 KiB goes as the
+// coded push (r4d_arc2_*, bit-exact) where its image fits the slot, on either mailbox; on a host
+// one the parts of the message past the kernel's register cache are decoded from `stage`, so the
+// link is read once. The register form, at a few chunks a thread, runs on P2P instances only.
 void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                                 long seq_ctrs, long slot_stride16, long inp, long out, long n_elem,
                                 long dtype, long stream, long nblocks, long nthreads, long drain,
@@ -286,9 +286,9 @@ void r4d_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_fla
 // 64 bytes behind them, as r4d_ar_entry.hip allocates it.
 // A non-zero `coded` (the gather form takes it too) carries the push at ~12.1 bits a bf16 value,
 // losslessly (r4d_ar_hc_write_coded_kernel: the same y and h, byte for byte), wherever
-// r4d_ar_coded2_ok says the message fits the form: whole 256-value waves, a P2P instance, and a
-// slot of r4d_ar_coded2_bytes. Both ranks must pass the same value. It then takes precedence over
-// the register form, which the caller keeps by coding large messages only.
+// r4d_ar_coded2_ok says the message fits the form: whole 256-value waves and a slot of
+// r4d_ar_coded2_bytes, over P2P or on a host mailbox. Both ranks must pass the same value. It then
+// takes precedence over the register form, which the caller keeps by coding large messages only.
 void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
                      long seq_ctrs, long slot_stride16, long y, long inj, long h, long M, long n,
                      long hc, long irow, long hrow, long stream, long nblocks, long nthreads,
@@ -300,7 +300,7 @@ void r4d_ar_wres_write(long peer_scratch, long my_scratch, long peer_flags, long
                        long rbf16, long rst, double mf, long stream, long nblocks, long nthreads,
                        long drain, long acq, long gate, long gate_ctr, long stage = 0,
                        long chain = 0, long coded = 0);
-int  r4d_ar_coded2_ok(long n16, long slot_stride16, long stage);
+int  r4d_ar_coded2_ok(long n16, long slot_stride16);
 // Bytes a slot must have for the coded form of any message of up to n16 16-byte words.
 long r4d_ar_coded2_bytes(long n16);
 // The same with the MoE gather as its prologue: y is produced, not read, from the routed experts'

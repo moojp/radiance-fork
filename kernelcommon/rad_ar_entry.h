@@ -542,10 +542,10 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * grown slot would carry a shard pair wider than the slot it grew to. */
     in->window = (long)cap_numel;
 #if RAD_AR_EXTENDED
-    /* A two-rank bf16 slot over P2P also holds the coded form of its largest message (the fused
-     * writes' coded push, r4d_ar_oneshot_2rank_exact.hip): 16.125 bytes a 16-byte word, 1/128
-     * more than the message. */
-    if (world == 2 && dtype_code == 0 && !host) {
+    /* A two-rank bf16 slot also holds the coded form of its largest message (the fused writes'
+     * coded push, r4d_ar_oneshot_2rank_exact.hip): 16.125 bytes a 16-byte word, 1/128 more than
+     * the message. A host mailbox's slots and their VRAM mirror grow alike. */
+    if (world == 2 && dtype_code == 0) {
         const long coded = align16(RAD_AR_FN(ar_coded2_bytes)(in->slot_bytes / 16));
         if (coded > in->slot_bytes) in->slot_bytes = coded;
     }
@@ -1583,6 +1583,10 @@ enum { RAD_AR_SYM(AR_WHT6_FUSED_THREADS) = 512 };
  * Qwen3.8-Flash-Next's prefill sends 0.8% (the mixers) and 0.02% (the experts) of its words raw,
  * 12.16 and 12.13 bits a value.
  *
+ * A host mailbox (no peer path) takes the same floor. The table above is P2P's and has no mailbox
+ * column: there each card's own link carries its push out and the peer's bytes in, and the coder's
+ * arithmetic is the same.
+ *
  * `coded` (0 or 1), a launch parameter no declaration carries, pins one launch: r4d_selftest's
  * arms. */
 enum { RAD_AR_SYM(AR_CODED_MIN_BYTES) = 512 * 1024 };
@@ -1601,7 +1605,7 @@ static long long ar_coded_min_bytes() { return (long long)RAD_AR_SYM(AR_CODED_MI
  * the launch's `coded`) and fitting the form (r4d_ar_coded2_ok; the gather's launcher adds its
  * table's bound). Both ranks decide from the same M and n. */
 static long ar_coded(const RadArgs* a, const ArInst* in, long words16) {
-    if (in->host || !RAD_AR_FN(ar_coded2_ok)(words16, in->slot16, in->my_stage)) return 0;
+    if (!RAD_AR_FN(ar_coded2_ok)(words16, in->slot16)) return 0;
     const long long pin = RAD_AR_FN(geti_or)(a, "coded", -1);
     if (pin >= 0) return pin != 0;
     return (long long)words16 * 16 >= ar_coded_min_bytes();

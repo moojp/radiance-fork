@@ -84,6 +84,32 @@ __device__ __forceinline__ unsigned r4d_arc2_sum(const R4dArc2& s, int k0) {
     h += r4d_archk_mix(s.spill[k0 + lane], R4D_ARC2_SPILL + (unsigned)(k0 + lane));
   return h;
 }
+// r4d_arc2_sum over a slot of a host mailbox: the dwords it loads also go into the instance's VRAM
+// mirror, `md` bytes on (r4d_archk_md; 0 over P2P, where it is r4d_arc2_sum), so the decode behind
+// an agreeing check crosses the link no second time. The base word goes in from lane 0, whose load
+// of it is the one the check covers.
+__device__ __forceinline__ unsigned r4d_arc2_sum_keep(const R4dArc2& s, int k0, long md) {
+  const int lane = (int)(threadIdx.x & 31u);
+  const unsigned* const bp = &s.bases[k0 >> 5];
+  const unsigned bw = r4d_archk_keep(bp, lane == 0 ? md : 0L);
+  unsigned h = lane == 0 ? r4d_archk_mix(bw, R4D_ARC2_BASES + (unsigned)(k0 >> 5)) : 0u;
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const unsigned at = 3u * (unsigned)k0 + (unsigned)(32 * j + lane);
+    h += r4d_archk_mix(r4d_archk_keep((const unsigned*)&s.packed[at], md), at);
+  }
+  if (((bw >> ((lane >> 3) * 8)) & 0xffu) == 0xFFu)
+    h += r4d_archk_mix(r4d_archk_keep((const unsigned*)&s.spill[k0 + lane], md),
+                       R4D_ARC2_SPILL + (unsigned)(k0 + lane));
+  return h;
+}
+// Where the decode behind the check reads a message of n16 chunks: slot `slot` of `my_base` over
+// P2P, its copy in the mirror on a host mailbox (`stage` != 0).
+__device__ __forceinline__ R4dArc2 r4d_arc2_read(const int4* my_base, unsigned slot,
+                                                 int slot_stride16, int n16, long stage) {
+  return r4d_arc2_at(r4d_archk_moved(my_base + (size_t)slot * slot_stride16,
+                                     r4d_archk_md(stage, my_base)), n16);
+}
 // This lane's chunk of the wave's chunks [k0, k0 + 32) back from a slot; every lane calls.
 __device__ __forceinline__ int4 r4d_arc2_get(const R4dArc2& s, int k0) {
   const int lane = (int)(threadIdx.x & 31u);
