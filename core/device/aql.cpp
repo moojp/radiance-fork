@@ -5715,6 +5715,16 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
     return true;
 }
 
+/* The end of a pinned range's huge-page advice, once its pages are in and locked. The advice leaves the
+ * range to khugepaged, which wakes every scan_sleep_millisecs (10 s) and gathers a 2 MiB stretch that got
+ * 4 KiB pages into one huge page. The pages are mirrored, not pinned (lock_against_swap), so each such move
+ * makes the driver evict and restore every queue of the process: every card stops for 0.1 s and more. The
+ * huge pages already there stay. RADIANCE_PIN_KHUGEPAGED=1 leaves the advice on. */
+static void keep_from_khugepaged(void* p, int64_t len) {
+    static const bool leave = [] { const char* e = std::getenv("RADIANCE_PIN_KHUGEPAGED"); return e && *e == '1'; }();
+    if (!leave) (void)::madvise(p, (size_t)len, MADV_NOHUGEPAGE);
+}
+
 void* pin_pieces(int64_t bytes) {
     std::vector<hsa_agent_t> cards;
     for (const Dev& d : G().dev) cards.push_back(d.agent);
@@ -5750,6 +5760,7 @@ void* pin_pieces(int64_t bytes) {
         ::munmap(p, (size_t)len);
         return nullptr;
     }
+    keep_from_khugepaged(p, len);
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
     return p;
