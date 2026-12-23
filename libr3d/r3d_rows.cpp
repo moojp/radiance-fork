@@ -943,6 +943,12 @@ static const RadConstraint cKvStoreFp8ds[] = { C_GE("M", 1), C_GE("head_dim", 12
 /* `quant_act_i8` is the per-row int8 whose codes are in the int8 WMMA's step order, so its width
  * is a whole 16-byte step. `quant_act_i8g` is per group with row-major codes, as a dot2 GEMM reads
  * them; it is the activation of this library's i8a8 row. */
+extern "C" int r3dh_rad_mg_gu_silu_async(const RadArgs*, RadStream);
+extern "C" int r3dh_rad_mg_down_async(const RadArgs*, RadStream);
+static const RadConstraint cMgGuSiluAsync[] = {C_IN("dtype", "mg_gu_silu_async"), C_EQ("group", 256), C_EQ("K", 6656), C_EQ("N", 39936)};
+static const RadConstraint cMgGuFirst[] = {C_IN("dtype", "mg_gu_first"), C_EQ("group", 256), C_EQ("K", 6656), C_EQ("N", 39936)};
+static const RadConstraint cMgDownAsync[]   = {C_IN("dtype", "mg_down_async"), C_EQ("group", 256), C_EQ("K", 19968), C_EQ("N", 6656)};
+
 static const RadConstraint c_rmsnorm_quant_g256[] = { C_IN("dtype", "bf16"), C_EQ("n", 6656) };
 static const RadConstraint c_silu_mul_quant_g256[] = { C_IN("dtype", "bf16"), C_EQ("n", 19968), C_EQ("group", 256) };
 static const RadConstraint c_sigmoid_mul_quant_g256[] = { C_IN("dtype", "bf16"), C_EQ("n", 4096), C_EQ("group", 256) };
@@ -3740,7 +3746,23 @@ ROW_DEV("gemm_nt_q_mxfp4a8_m16", "gemm_nt_q", "gemm",
     "fp8_e4m3 a with an f32 scale per (row, 128 of K), fp4_e2m1 codes with an e8m0 scale per (row, 32 of K) -- `b_ref`, the same exponent plane, is accepted and ignored, bf16 y, fp32 accumulation; a reserved e8 (0, 255) is refused",
     R3D_PRIO_GEMM_FP8, cGemmQMxfp4a8M16, tImpl2, NELEM(tImpl2), impl_tune_valid, nullptr, nullptr, r3d_rad_gemm_nt_q_mxfp4a8_m16, nullptr, nullptr, nullptr, r3d_shape_gemm_nt_q_mxfp4a8),
 
-ROW_DEV_NOTUNE("gemm_nt_q_w4a8i8_asym_g256", "gemm_nt_q", "gemm",
+ ROW_DEV_NOTUNE("mg_gu_first", "gemm_nt_q", "gemm",
+     "Muse Glimmer group-major GU GEMM + in-epilogue per-group SiLU G256 quant (tile async producer)",
+     "MG TP1 BF16 K=6656 N=39936 group=256 T<=16",
+     "q8,s8,w,ws,asum -> b_gu + down.{q8,s8,asum}",
+     R3D_PRIO_ONLY, cMgGuFirst, r3dh_rad_mg_gu_silu_async, nullptr, r3dh_rad_layout_w4a8i8_asym, r3dh_rad_relayout_w4a8i8_asym, nullptr),
+ ROW_DEV_NOTUNE("mg_gu_silu_async", "gemm_nt_q", "gemm",
+     "Muse Glimmer group-major GU GEMM + in-epilogue per-group SiLU G256 quant (tile async producer)",
+     "MG TP1 BF16 K=6656 N=39936 group=256 T<=16",
+     "q8,s8,w,ws,asum -> b_gu + down.{q8,s8,asum}",
+     R3D_PRIO_ONLY, cMgGuSiluAsync, r3dh_rad_mg_gu_silu_async, nullptr, r3dh_rad_layout_w4a8i8_asym, r3dh_rad_relayout_w4a8i8_asym, nullptr),
+ ROW_DEV_NOTUNE("mg_down_async", "gemm_nt_q", "gemm",
+     "Muse Glimmer tile-async consumer Down GEMM overlapping GU+SiLU tail",
+     "MG TP1 BF16 K=19968 N=6656 group=256 T<=16",
+     "down.{q8,s8,w,ws,asum} -> b_h",
+     R3D_PRIO_ONLY, cMgDownAsync, r3dh_rad_mg_down_async, nullptr, r3dh_rad_layout_w4a8i8_asym, r3dh_rad_relayout_w4a8i8_asym, nullptr),
+
+  ROW_DEV_NOTUNE("gemm_nt_q_w4a8i8_asym_g256", "gemm_nt_q", "gemm",
     "fractional Q4 with groupwise int8 activations and additive FP16 offsets",
     "group 256, N divisible by 16, K divisible by 256",
     "row-major i8 codes, f32 scales and group-major sums; U4 weights with joined scale and offset",
@@ -5870,6 +5892,8 @@ extern "C" int rad_kernel_chain(int i) {
         /* the plain rmsnorm and the add/mul pair (r3d_model_bf16.hip) */ "rmsnorm_bf16", "add_bf16", "mul_bf16",
         /* the embedding and the row gather (r3d_model_bf16.hip) */ "embed_lookup_bf16", "gather_rows_bf16",
     };
+    if (!std::strcmp(k->name, "mg_gu_silu_async") || !std::strcmp(k->name, "mg_down_async"))
+        return 2;
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 1;
     return 0;

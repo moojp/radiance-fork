@@ -157,6 +157,7 @@ struct Layer {
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     rad_op op_post = 0, op_add = 0;
+    rad_op tile_gu = 0, tile_down = 0;
     rad_op q_norm = 0, q_ffn = 0, q_gate = 0, q_silu = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
@@ -179,6 +180,7 @@ struct Model {
     /* the residual stream and the two vocabulary edges */
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
     rad_buf b_q = 0, b_gate = 0, b_k = 0, b_v = 0, b_attn = 0;
+    rad_buf tile_space = 0;
     rad_buf b_gu = 0, b_ffn = 0;
 
     /* A rotated-int8 trunk, its family read from the first rotated trunk linear (layer 0's q in a
@@ -896,6 +898,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          RAD_INT("group", 256), RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS),
                           {m.b_gu}, {lay.ldown.q8, lay.ldown.s8, lay.ldown.s_sum});
             if (!lay.q_norm || !lay.q_ffn || !lay.q_gate || !lay.q_silu) return RAD_E_INVAL;
+            // The 52 KiB counter region is reset once at the start of each
+            // forward. Shift each layer view by 1 KiB. The scratch tail is
+            // shared because the residual depends on the previous Down.
+            const char *tile = std::getenv("RADIANCE_R3D_FFN_TILE_ASYNC");
+            if (tile && !std::strcmp(tile, "1") && g.n_layer == 52 && !m.calib.on && lay.q_ffn &&
+                g.max_tok >= 16) {
+                if (!m.tile_space)
+                    m.tile_space =
+                        decl_b(b, nm.f("ffn_tile_space"), RAD_I8, {1664 + 51, 1024}, RAD_BUF_PERSIST);
+                auto &up = lay.lgu;
+                auto &down = lay.ldown;
+                lay.tile_gu = decl_gemm_q(b, 16, 39936, 6656, 256, l ? "mg_gu_silu_async" : "mg_gu_first",
+                                          up.w, up.ws, {up.q8, up.s8, up.s_sum}, m.tile_space);
+                lay.tile_down = decl_gemm_q(b, 16, 6656, 19968, 256, "mg_down_async", down.w, down.ws,
+                                            {m.tile_space}, m.b_h);
+                if (!m.tile_space || !lay.tile_gu || !lay.tile_down)
+                    return RAD_E_INVAL;
+            }
         }
 
         if (m.calib.records(l)) {
@@ -1219,17 +1239,25 @@ static void step(RadCtx* c, const RadBatch* batch) {
             else RAD_ISSUE(c, l.op_fnorm, brows(m.b_x, T), RAD_W(l.w_fnorm), brows(m.b_h, T));
         }
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
-        if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
-        else if (l.q_ffn) l.lgu.gemm(c, m.b_gu, T);
-        else l.lgu.step(c, m.b_h, m.b_gu, T);
-        if (l.q_silu)
-            RAD_ISSUE_N(c, l.q_silu, T, brows(m.b_gu, T), brows(l.ldown.q8, T),
-                        brows(l.ldown.s8, T), RAD_B(l.ldown.s_sum));
-        else if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
-        else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
-        if (l.rot & kRotDown) l.rdown.step(c, m.a_ffn, m.b_h, T);
-        else if (l.q_silu)    l.ldown.gemm(c, m.b_h, T);
-        else                  l.ldown.step(c, m.b_ffn, m.b_h, T);
+        if (T >= 1 && T <= 16 && l.tile_gu && m.layers.front().tile_gu) {
+            auto space = brow_slice(m.tile_space, li, 1664, 1024);
+            RAD_ISSUE_N(c, l.tile_gu, T, brows(l.lgu.q8, T), brows(l.lgu.s8, T), RAD_W(l.lgu.w),
+                        RAD_W(l.lgu.ws), space, RAD_B(l.lgu.s_sum), RAD_NONE);
+            RAD_ISSUE_N(c, l.tile_down, T, space, RAD_NONE, RAD_W(l.ldown.w), RAD_W(l.ldown.ws),
+                        brows(m.b_h, T), RAD_NONE, RAD_NONE);
+        } else {
+            if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
+            else if (l.q_ffn) l.lgu.gemm(c, m.b_gu, T);
+            else l.lgu.step(c, m.b_h, m.b_gu, T);
+            if (l.q_silu)
+                RAD_ISSUE_N(c, l.q_silu, T, brows(m.b_gu, T), brows(l.ldown.q8, T),
+                            brows(l.ldown.s8, T), RAD_B(l.ldown.s_sum));
+            else if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
+            else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
+            if (l.rot & kRotDown) l.rdown.step(c, m.a_ffn, m.b_h, T);
+            else if (l.q_silu)    l.ldown.gemm(c, m.b_h, T);
+            else                  l.ldown.step(c, m.b_ffn, m.b_h, T);
+        }
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
         if (m.fuse_junc && l.j_ma.fits(T)) {
             l.j_ma.step(c, T);

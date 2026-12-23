@@ -2571,4 +2571,45 @@ TEST(museglimmer_native_g256_declares_four_fused_producers_per_layer) {
     }
 }
 
+TEST(museglimmer_g256_tile_ffn_routes_only_short_passes) {
+    RadEncoding e = rad_enc_affine(RAD_U4, RAD_F16, 1, 256);
+    rad_enc_add_plane(&e, "zero", RAD_F16, 1, 256);
+    RadBuilder b;
+    b.encs = muse_linears(e);
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    auto metadata = muse_meta_quant();
+    RadModelMeta m = *metadata.meta();
+    m.n_embd = 6656;
+    m.n_ff = 19968;
+    m.head_dim = 128;
+    m.n_head_kv = 2;
+    m.n_layers = 52;
+    MetaKV meta(m);
+    std::string layers, theta;
+    for (int i = 0; i < 13; ++i) {
+        layers += "sliding_attention sliding_attention sliding_attention full_attention ";
+        theta += "500000 500000 500000 0 ";
+    }
+    for (const char* pre : { "", "text_config." }) {
+        meta.set((std::string(pre) + "layer_types").c_str(), layers.c_str());
+        meta.set((std::string(pre) + "layer_rope_theta").c_str(), theta.c_str());
+    }
+    const char* key = "RADIANCE_R3D_FFN_TILE_ASYNC";
+    const char* env = std::getenv(key);
+    const std::string saved = env ? env : "";
+    setenv(key, "1", 1);
+    int rc = museglimmer_ct::declare(&b, meta.meta(), &ctx);
+    if (env) setenv(key, saved.c_str(), 1);
+    else unsetenv(key);
+    REQUIRE_EQ(rc, RAD_OK);
+    for (int rows : {1, 10, 16, 17, 32}) {
+        auto k = kit(b, {}, {rows});
+        auto v = run_passes(b, museglimmer_ct::step, {k.get()}, 0, 1);
+        CHECK_PASSES(b, v);
+        auto ops = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(ops, "silu_mul_quant_g256"), rows <= 16 ? 0 : 52);
+        CHECK_EQ(count_issued(ops, "gemm_nt_q"), 52 * 7);
+    }
+}
+
 RAD_TEST_MAIN()

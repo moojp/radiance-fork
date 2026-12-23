@@ -303,7 +303,9 @@ extern "C" int r3dh_rad_layout_w4a8i8_asym(const RadParam* p, int n_p, int opera
 {
     if (n < 2 || operand != 3) return RAD_E_UNSUPPORTED;
     const char* dt = r3d_pgets(p, n_p, "dtype");
-    if (!dt || std::strcmp(dt, "w4a8i8_asym") != 0) return RAD_E_DTYPE;
+    if (!dt || (std::strcmp(dt, "w4a8i8_asym") && std::strcmp(dt, "mg_gu_first") &&
+                std::strcmp(dt, "mg_gu_silu_async") && std::strcmp(dt, "mg_down_async")))
+        return RAD_E_DTYPE;
     const long long group = r3d_pgeti_or(p, n_p, "group", 0);
     if (group != 256) return RAD_E_DTYPE;
     if (!planes || !enc || !rad_enc_is(enc, "affine")) return RAD_E_DTYPE;
@@ -340,7 +342,19 @@ extern "C" int r3dh_rad_relayout_w4a8i8_asym(const RadParam* p, int n_p, int ope
                                              const RadTensor* planes, int n_planes, void* dst,
                                              int64_t dst_bytes)
 {
-    (void)p; (void)n_p;
     if (operand != 3) return RAD_E_UNSUPPORTED;
+    const char* dt = r3d_pgets(p, n_p, "dtype");
+    if (dt && !std::strncmp(dt, "mg_", 3)) {
+        // Reject the wrong plane geometry before uploading any weights.
+        const bool down = !std::strcmp(dt, "mg_down_async");
+        if (!planes || n_planes != 2) return RAD_E_SHAPE;
+        for (int i = 0; i < n_planes; ++i) {
+            const auto& t = planes[i];
+            if (t.rank != 2 || t.shape[0] != (down ? 6656 : 39936) ||
+                t.shape[1] != (down ? 78 : 26)) return RAD_E_SHAPE;
+        }
+    }
     return rad_planes_relayout(enc, sel, planes, n_planes, dst, dst_bytes);
 }
+
+#include "r3dh_muse_ffn_tile.h"
