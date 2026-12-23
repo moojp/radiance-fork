@@ -791,3 +791,14 @@ headings name the removed patch files, whose diffs are in git history.
       (validating mapping type and string keys), and implement `update()` on `value_object_t`
       (supporting a positional mapping or pair iterable plus keyword arguments).
       tests/chat_test.cpp (dict_unpacks_kwargs_mapping_and_supports_update).
+
+  patches/0028-jinja-floats-keep-their-value.patch
+
+      llama.cpp's 77390baa ("jinja : write floats in tojson as Python does (#30362)"), 82e1e2fd
+      ("jinja : write nan and inf in tojson as json.dumps does (#30483)") and ad10e73c ("jinja :
+      write floats as Python's str() in {{ x }} (#33820)"), after the lifted commit; drop it on the
+      next refresh. tojson wrote a float with the stream's six significant digits (1798051615.123
+      became 1.79805e+09, -74.0 became -74), and `{{ x }}`, `~` and value_float_t::as_string() with
+      six decimals (5e-07 became 0.0), so numbers in replayed tool calls and in tool definitions
+      reached the model changed. Both now write the shortest digits that read back as the same
+      double. tests/chat_test.cpp (floats_in_a_template_keep_their_value).

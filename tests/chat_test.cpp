@@ -1817,6 +1817,40 @@ TEST(dict_unpacks_kwargs_mapping_and_supports_update) {
     CHECK(ds41_like.caps().probe_error.empty());
 }
 
+/* A float in the request (a tool call the client sends back, a default in a tool definition) must reach
+ * the model as the number it is. The engine wrote it with the stream's six significant digits through
+ * `tojson` (1798051615.123 became 1.79805e+09) and with six decimals through `{{ x }}` (5e-07 became
+ * 0.0). The expected texts are Python's json.dumps() and str(), which the reference templates run on. */
+TEST(floats_in_a_template_keep_their_value) {
+    const std::string args = R"({"lat":-118.2437,"whole":-74.0,"price":1234567.89,"ts":1798051615.123,"tol":5e-07,"sum":0.30000000000000004,"big":1e16,"n":3,"list":[0.1,100.0]})";
+    const json call = { { "id", "c1" }, { "type", "function" },
+                        { "function", { { "name", "f" }, { "arguments", args } } } };
+    const json msgs = json::array({ { { "role", "user" }, { "content", "go" } },
+                                    { { "role", "assistant" }, { "content", "" },
+                                      { "tool_calls", json::array({ call }) } } });
+    auto history = [&](const char* print) {
+        ChatTemplate t;
+        CHECK_OK(t.load(std::string("{%- for m in messages %}{%- if m.tool_calls %}"
+                                    "{%- for c in m.tool_calls %}") + print +
+                        "{%- endfor %}{%- endif %}{%- endfor %}", "", ""));
+        ChatPrompt p;
+        ChatOptions opt;
+        CHECK_OK(t.apply(msgs, json(), opt, &p));
+        return p.prompt;
+    };
+    CHECK_EQ(history("{{- c.function.arguments | tojson -}}"), std::string(R"({"lat": -118.2437, "whole": -74.0, "price": 1234567.89, "ts": 1798051615.123, "tol": 5e-07, "sum": 0.30000000000000004, "big": 1e+16, "n": 3, "list": [0.1, 100.0]})"));
+    /* How the templates that write one argument at a time do it: `{{ v }}`, `~` and `|string`. */
+    CHECK_EQ(history("{%- for k, v in c.function.arguments | items -%}"
+                     "{%- if k not in ['price', 'sum', 'big', 'n', 'list'] -%}"
+                     "{{- k }}={{ v }},{{ v ~ '' }},{{ v | string }};{% endif -%}{%- endfor -%}"),
+             std::string("lat=-118.2437,-118.2437,-118.2437;whole=-74.0,-74.0,-74.0;"
+                         "ts=1798051615.123,1798051615.123,1798051615.123;tol=5e-07,5e-07,5e-07;"));
+
+    CHECK_EQ(render_inline("{% set x = '1e308'|float * 10 %}{{ [x, 0 - x]|tojson }} {{ x|string }}"),
+             std::string("[Infinity, -Infinity] inf"));
+    CHECK_EQ(render_inline("{{ {1.5: 2.0}|tojson }}"), std::string(R"({"1.5": 2.0})"));
+}
+
 /* Inkling 2 Mini's template writes its tool list with `tools | tojson(sort_keys=true, ...)`, which
  * the vendored engine threw "tojson sort_keys=true not implemented" on: the probe swallowed the
  * throw, reported the model without tool support, and tools were off for it. */
