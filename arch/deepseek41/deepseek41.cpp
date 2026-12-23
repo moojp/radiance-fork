@@ -72,6 +72,7 @@ struct Cfg {
     double  hc_eps = 0, eps = 0;
     double  theta = 0, comp_theta = 0, yarn_factor = 0, yarn_low = 0, yarn_high = 0;
     std::vector<int64_t> ratio, kv_src, idx_src, ple;
+    int64_t ced_replay = 1, ced_band_rows = 0, ced_force = 0;
     int64_t ngram = 0, ple_heads = 0, ple_dim = 0, ple_rows = 0, pad = 0;
     int64_t n_vocab = 0;
     /* derived, per layer */
@@ -83,6 +84,24 @@ struct Cfg {
         return -1;
     }
 };
+
+/* attention.ced_replay: the split's cut/shape gate. The card's causal encoder-decoder makes the
+ * last kv source the last encoder layer, so the split is only the card's schedule at half the
+ * depth, with no compressing layer and no Engram layer past it: the decoder half then holds no
+ * compressor to write and no table row to gather, only window keys and the global KV of the cut
+ * layer's source. Returns false and still fills `cut_out` with the last kv source when the shape
+ * does not admit the split. */
+static bool ced_shape_gate(const Cfg& c, int* cut_out) {
+    int64_t cut = -1;
+    for (int64_t s : c.kv_src) cut = std::max(cut, s);
+    bool ok = cut > 0 && cut * 2 == c.n_layer && (size_t)cut < c.ratio.size() &&
+              c.ratio[(size_t)cut] <= 1;
+    for (int64_t l = cut; ok && l < c.n_layer; ++l)
+        ok = (size_t)l < c.ratio.size() && c.ratio[(size_t)l] <= 1;
+    for (int64_t p : c.ple) ok = ok && p < cut;
+    if (cut_out) *cut_out = (int)cut;
+    return ok;
+}
 
 static std::string key(const char* k) { return std::string("deepseek41.") + k; }
 /* DeepSeek's release states the same values in its config.json (text_config's keys, which the
@@ -207,6 +226,12 @@ static int read_cfg(Cfg& c, const RadModelMeta* m) {
     c.ratio = gl(m, "attention.compress_ratios");
     c.kv_src = gl(m, "attention.kv_source_layers");
     c.idx_src = gl(m, "attention.indexer.source_layers");
+    c.ced_replay = gi(m, "attention.ced_replay", 1);
+    /* The A/B instrument: one binary, one container, the split on or off. RADIANCE_DS41_CED=0 is the
+     * full path (the control); any other value forces it on. Unset, the checkpoint decides. */
+    if (const char* s = std::getenv("RADIANCE_DS41_CED"); s && s[0]) c.ced_replay = (s[0] == '0' && s[1] == 0) ? 0 : 1;
+    c.ced_band_rows = gi(m, "attention.ced_band_rows", 0);
+    c.ced_force = gi(m, "attention.ced_force", 0);
     c.ple = gl(m, "ple.layers");
     c.ngram = gi(m, "ple.ngram_size", 0);
     c.ple_heads = (c.ngram - 1) * gi(m, "ple.heads_per_ngram", 0);
@@ -531,6 +556,27 @@ struct Model {
     int64_t e_cols = 0, e_n = 0;
     /* The trims declare applies (kTrim*, from step_trims). */
     int trim = 0;
+    /* attention.ced_replay: the last kv source (the card's last encoder layer, H_{L/2}), -1 where
+     * this checkpoint's shape is not the card's causal encoder-decoder (declare() derives it). */
+    int ced_cut = -1;
+    /* attention.ced_replay is set and the shape fits: the split is this model's schedule. step()
+     * runs the encoder half over every prompt row and the decoder band from the cut layer over the
+     * tail's rows. Off, the step is the stock one. */
+    bool ced = false;
+    /* The band's staging copies: a cast each, in place (same dtype), rows [R0, R0+T) moved to
+     * [0, T) and the final norm's rows [0, T) moved back to [R0, R0+T). The band's own {0, rows}
+     * cu_seqlens and its window group's `used` are transients written from an immutable pinned
+     * host triplet per distinct row count (ced_bounds) every step the band runs. */
+    rad_op ced_h_in = 0, ced_p_in = 0, ced_h_out = 0;
+    rad_buf ced_cu = 0, ced_used = 0;
+    /* One immutable pinned {0, rows, rows} triplet per distinct band tail row count: a queued H2D
+     * copy may still read its block after the host starts the next step, so a block is never
+     * rewritten. Freed when the model is replaced or the plugin closes. */
+    std::map<int64_t, int32_t*> ced_bounds_h;
+    ~Model() {
+        for (auto& e : ced_bounds_h)
+            if (e.second) rad_dev_free(e.second, RAD_MEM_HOST_PINNED);
+    }
     /* kTrimOnes: the shared arm's ones plane filled once a step, not once a layer. */
     rad_op shared_one = 0;
 };
@@ -1391,6 +1437,24 @@ static int buffers(RadBuilder* b, Model& m) {
     mw.sout = bf("shared_out", { T, D });
     mw.sgate = bf("shared_one", { T, 1 });
     m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, D }, RAD_BUF_PERSIST);
+    /* attention.ced_replay: the band's staging (step()), a plane of the encoder half's shared
+     * state each, moved to the front of the same plane; the row range is one band, window +
+     * max_spec. `cast` with the same dtype either way is the copy. The band's own {0, rows}
+     * cu_seqlens and its window group's `used` are declared here, written from an immutable pinned
+     * host triplet per distinct row count (ced_bounds) every step the band runs. */
+    if (m.ced && m.ced_cut > 0) {
+        const auto cpop = [&](rad_buf h, int64_t n, const char* dt) {
+            return op(b, "cast",
+                      { RAD_RANGE("M", 1, T), RAD_INT("n", n), RAD_STR("from", dt), RAD_STR("to", dt) },
+                      {}, { h }, { h });
+        };
+        m.ced_h_in = cpop(m.h0, HN, "bf16");
+        m.ced_p_in = cpop(m.pre_f, c.hc, "f32");
+        m.ced_h_out = cpop(m.final_hidden, D, "bf16");
+        m.ced_cu = decl_b(b, nm.f("ced_cu"), RAD_I32, { 2 });
+        m.ced_used = decl_b(b, nm.f("ced_used"), RAD_I32, { g.max_seqs });
+        if (!m.ced_h_in || !m.ced_p_in || !m.ced_h_out || !m.ced_cu || !m.ced_used) return RAD_E_INVAL;
+    }
     m.logit_input = bf("logit_input", { g.max_logit_rows, D });
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
     return rad_declare_logits(b, m.logits);
@@ -1774,10 +1838,17 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         if (l > 0 && !L.e_ids && ar_pcn_world(m))
             L.ar_pcn_a = ar_post_collapse_norm(b, m, T, 0, L.attn_norm, m.act.x, m.h1, m.post,
                                                m.comb, m.h0, m.pre_f, m.xcol, m.xn);
-        if (!L.pcn_a) L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
+        /* attention.ced_replay: the cut layer's fused collapse+norm is issued at the end of the
+         * previous layer's body, over every row; the decoder band re-enters the layer from its own
+         * staged rows, so it needs the unfused form to rebuild xn there. Idempotent with the fused
+         * op, and declared only for the split (the default graph is unchanged). */
+        if (!L.pcn_a || (m.ced && l == m.ced_cut))
+            L.cn_a = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn);
         /* pcn_a collapses the streams before the previous layer's fold projects them; a steered
-         * step collapses them again after it. */
-        if (L.pcn_a && m.cv_on && HcProject::layer_active(m.cvec, l - 1) &&
+         * step collapses them again after it. The CED cut layer already declares its unfused
+         * collapse as cn_a (daily CED band), which is issued after the fold as well. */
+        if (L.pcn_a && !(m.ced && l == m.ced_cut) && m.cv_on &&
+            HcProject::layer_active(m.cvec, l - 1) &&
             !(L.cv_cn = collapse_norm(b, m, T, L.attn_norm, m.h0, m.pre_f, m.xcol, m.xn))) {
             fprintf(stderr, "radiance: deepseek41: no mhc_collapse_rmsnorm beside the fused "
                             "post -- this rank cannot serve the control vector\n");
@@ -2759,6 +2830,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * graph. index_runs already caps the plane at min(max_tok, real->irows):
      * no run can score more rows than the step has. */
     if (real) m.iparts = real->iparts;
+    /* attention.ced_replay (step()): the prefill split's cut. The card's causal encoder-decoder makes
+     * the last kv source the last encoder layer, so the split is only the card's schedule at half
+     * the depth, with no compressing layer and no Engram layer past it: the decoder half then holds
+     * no compressor to write and no table row to gather, only window keys and the global KV of the
+     * cut layer's source. */
+    {
+        m.ced = m.c.ced_replay != 0;
+        int cut = -1;
+        const bool ok = ced_shape_gate(m.c, &cut);
+        m.ced_cut = ok ? cut : -1;
+        /* One line, so an A/B that reads flat can say whether the split engaged at all. */
+        std::fprintf(stderr, "radiance: deepseek41: ced=%d cut=%d n_layer=%lld kv_max=%lld\n",
+                     (int)m.ced, m.ced_cut, (long long)m.c.n_layer, (long long)cut);
+    }
     DS_TRY(buffers(b, m));
     m.cvec = ctx->cvec;
     m.cv_on = HcProject::declare_mask(b, nm.f("projection_on"), g, m.cvec);
@@ -3158,8 +3243,738 @@ static void mix_f_beside(RadCtx* x, void* a) {
                 RAD_W(L.hc_f_base), brows(m.pre_f, T), brows(m.post, T), brows(m.comb, T));
 }
 
+/* attention.ced_replay: the band's depth and block-aligned first row. The depth must cover one
+ * sliding window for the cut layer's replay plus one per decoder layer, so the decoder half sees
+ * an exact window; `attention.ced_band_rows` may only raise it. R0c is a whole window block,
+ * `ced_tail = T - R0c` is the band's row count. */
+struct CedBandGeom {
+    int64_t band_min = 0, band_rows = 0, R0c = 0, ced_tail = 0;
+};
+
+static CedBandGeom ced_band_geom(int64_t n_tok, int64_t n_layers, int64_t cut, int64_t window,
+                                 int64_t max_spec, int64_t override_rows, int64_t bs_w) {
+    CedBandGeom b;
+    const int64_t spec = max_spec > 0 ? max_spec : 0;
+    b.band_min = std::max<int64_t>(window + spec, (n_layers - cut) * window + spec);
+    b.band_rows = override_rows > b.band_min ? override_rows : b.band_min;
+    const int64_t bs = bs_w > 1 ? bs_w : 16;
+    b.R0c = n_tok > b.band_rows ? ((n_tok - b.band_rows) / bs) * bs : 0;
+    b.ced_tail = n_tok - b.R0c;
+    return b;
+}
+
+/* attention.ced_replay: the band's window block-table shift, validated before it rebases the
+ * row. The window table is rebased at the sequence's first held position (`first_block_pos`), so
+ * the band's first row sits `used - ced_tail` positions into its row; `wskip` is that span in
+ * blocks. Refuse the split when the host mirror is absent, the span is shorter than the step (or
+ * negative), not block-aligned (the kernel recovers its read floor from the band's `used`), or
+ * the rebased row would run past `block_table_pitch`. */
+static bool ced_wskip(const RadKVGroupBatch* wb, int64_t n_tok, int64_t ced_tail, int64_t bs_w,
+                      int64_t* wskip_out) {
+    if (wskip_out) *wskip_out = 0;
+    if (!wb || !wb->block_table || !wb->seqused_h || bs_w <= 0) return false;
+    const int64_t used = (int64_t)wb->seqused_h[0];
+    if (used < n_tok || used < ced_tail) return false;
+    const int64_t span = used - ced_tail;
+    if (span < 0 || span % bs_w != 0) return false;
+    const int64_t wskip = span / bs_w;
+    const int64_t blocks = (ced_tail + bs_w - 1) / bs_w;
+    if (wskip < 0 || blocks < 0) return false;
+    if (wb->block_table_pitch < 0 || wskip + blocks > wb->block_table_pitch) return false;
+    if (wskip_out) *wskip_out = wskip;
+    return true;
+}
+
+/* attention.ced_replay + DSpark: the encoder pass writes a target layer's tap over every row
+ * only at layers <= ced_cut; a tap above the cut is written by the decoder band, rows
+ * [R0, R0+ced_tail). The drafter's query reads only the last `window` positions
+ * (c.window + block + max_spec) before its anchor and its context pass fills the same window
+ * cache in order, so a band tail covering that window leaves no stale key in the cache it reads.
+ * A tap at or below the cut is written whole and needs no band. */
+static bool ced_taps_safe(const Dsp& d, int ced_cut, int64_t ced_tail, int64_t window) {
+    if (!d.on) return true;
+    bool above = false;
+    for (int64_t t : d.taps) above = above || t > ced_cut;
+    return !above || ced_tail >= window;
+}
+
+/* The CED split's exact gate: the conditions step_ced() checks before it runs the encoder half
+ * over every row and the decoder band over the tail. Shared with pass_key(), which returns 0
+ * only when step() routes a pass to step_ced() and this gate takes the split (the band's bounds
+ * are then issued outside the op graph through ced_bounds()). A fallback pass -- multi-sequence,
+ * mixed prefill+decode, draft or encoder pass, sub-band chunk, or a wskip/DSpark-tap refusal --
+ * keeps its tape. */
+static bool ced_split_gate(const Model& m, const RadBatch* batch, const RadKVGroupBatch* wb,
+                           CedBandGeom* geom_out, int64_t* wskip_out) {
+    const auto& c = m.c;
+    const auto& g = m.g;
+    const int64_t T = batch ? batch->n_tok : 0;
+    const int64_t n_issue = (int64_t)m.layers.size();
+    const int64_t bs_w = m.win_bs > 1 ? m.win_bs : 16;
+    const CedBandGeom bg = ced_band_geom(T, n_issue, m.ced_cut, c.window, g.max_spec,
+                                         m.c.ced_band_rows, bs_w);
+    if (geom_out) *geom_out = bg;
+    if (wskip_out) *wskip_out = 0;
+    if (!batch) return false;
+    int64_t wskip = 0;
+    const bool ok = m.ced && m.ced_cut > 0 && !m.zero &&
+                    batch->draft_pass == 0 && batch->enc_n_patch <= 0 &&
+                    batch->n_seq_decode == 0 && batch->n_seq == 1 && batch->n_spec <= 0 &&
+                    batch->n_out <= 1 && (bg.R0c >= bg.band_rows || m.c.ced_force > 0) &&
+                    /* The staging copies move [R0, R0 + tail) to [0, tail): the gate keeps the
+                     * copy's source and destination disjoint. band_rows is the depth the replay
+                     * needs; the tail is what the copy moves, and block-aligned R0c can sit up to
+                     * a block below it at the boundary, so state the copy's own condition rather
+                     * than infer it. (The 12-06 `R0c >= bs_w` relaxation overlapped them and
+                     * returned 0/32, KL 15.4.) */
+                    bg.R0c >= bg.ced_tail &&
+                    /* The window-table rebasing must be in range and block-aligned; a null host
+                     * mirror or a non-aligned/out-of-pitch shift refuses the split cleanly (the
+                     * same answer on every rank) rather than reading a wrong row. The window
+                     * group must also carry its slot mapping (step_ced refuses the step without
+                     * it before the split gate). */
+                    wb && wb->slot_mapping &&
+                    ced_wskip(wb, T, bg.ced_tail, bs_w, &wskip) &&
+                    /* DSpark taps above the cut are written only over the band; their drafter
+                     * reads the trailing cache window, so the split needs a band tail covering
+                     * it. */
+                    ced_taps_safe(m.dsp, m.ced_cut, bg.ced_tail,
+                                  c.window + m.dsp.block + (g.max_spec > 0 ? g.max_spec : 0));
+    if (ok && wskip_out) *wskip_out = wskip;
+    return ok;
+}
+
+/* attention.ced_replay: the band's {0, rows} cu_seqlens and its window group's `used`, on the
+ * card. Both are transients, written on the step's stream from one immutable pinned host triplet
+ * per distinct `rows` (ced_bounds_h): the block is written once and never rewritten, so a queued
+ * H2D copy of this step cannot read a value a later step put there. `used` = the band's rows puts
+ * the kernel's read floor (last + 1 - used) at the band's first row, which is why the band's
+ * block table row is shifted by the same first block. Null when the band cannot be put on the
+ * card; the caller fails the step rather than silently taking a different schedule on one rank. */
+static const int32_t* ced_bounds(RadCtx* x, Model& m, int64_t rows) {
+    if (!m.ced_cu || !m.ced_used) return nullptr;
+    int32_t* h = nullptr;
+    const auto it = m.ced_bounds_h.find(rows);
+    if (it != m.ced_bounds_h.end()) {
+        h = it->second;
+    } else {
+        h = (int32_t*)rad_dev_alloc(4 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        if (!h) {
+            std::fprintf(stderr, "radiance: deepseek41: no pinned host memory for the CED band's "
+                                 "window bounds (rows=%lld)\n", (long long)rows);
+            return nullptr;
+        }
+        h[0] = 0;
+        h[1] = (int32_t)rows;
+        h[2] = (int32_t)rows;   /* the group's `used`: one sequence in the band */
+        m.ced_bounds_h.emplace(rows, h);
+    }
+    int32_t* d = (int32_t*)rad_buf_ptr(x, m.ced_cu);
+    int32_t* u = (int32_t*)rad_buf_ptr(x, m.ced_used);
+    if (!d || !u ||
+        rad_memcpy_async(d, h, 2 * (int64_t)sizeof(int32_t), rad_stream(x)) != RAD_OK ||
+        rad_memcpy_async(u, h + 2, (int64_t)sizeof(int32_t), rad_stream(x)) != RAD_OK)
+        return nullptr;
+    return d;
+}
+
+
+static void step_ced(RadCtx* x, const RadBatch* batch) {
+    auto& m = *models[rad_rank(x)];
+    /* A drafter pass: the sign gives the kind (rad_runtime.h); zero is a trunk step. */
+    if (batch->draft_pass != 0) {
+        if (!m.dsp.on) {
+            rad_step_fail(x, "deepseek41: a drafter pass and no DSpark drafter is declared (the checkpoint "
+                             "carries none, or declare ran at max_spec 0)");
+            return;
+        }
+        if (batch->draft_pass > 0) dsp_query(x, m, batch);
+        else dsp_context(x, m, batch);
+        return;
+    }
+    /* An encoder pass: one image's patches through the tower, no text tokens and no KV. */
+    if (batch->enc_n_patch > 0) {
+        if (!m.vis.on) {
+            rad_step_fail(x, "deepseek41: an encoder pass and no vision tower is declared (the "
+                             "container carries no vision_config, or declare ran at max_enc_patches 0)");
+            return;
+        }
+        m.vis.step(x, batch);
+        return;
+    }
+    const auto& c = m.c;
+    const auto& g = m.g;
+    const int64_t T = batch->n_tok, S = batch->n_seq, D = c.n_embd;
+    const int64_t HD = g.n_head * c.head_dim, hd = c.head_dim;
+    const RadOperand pos = praw(batch->positions, RAD_I32, T);
+    const auto* wb = kv_batch(batch, m.win);
+    /* Some row takes the control vector: the steered ops are issued, and the rows whose switch is
+     * 0 come through them unchanged (step() carries the same switch). */
+    const bool steer = m.cv_on && (batch->control_vector & 1);
+    bool fin_redo = false;
+    if (!wb || !wb->block_table || !wb->slot_mapping) {
+        rad_step_fail(x, "deepseek41: the window group has no block table");
+        return;
+    }
+
+    RAD_ISSUE_N(x, m.embed, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.token), brows(m.xcol, T));
+    m.mrows.step(x, batch, m.xcol, T);
+    if (m.embed_ar) RAD_ISSUE_N(x, m.embed_ar, T * D, brows(m.xcol, T), RAD_NONE);
+    for (int64_t i = 0; i < c.hc; ++i)
+        RAD_ISSUE_N(x, m.expand, T, brows(m.xcol, T), bcol(m.h0, i * D, D, T));
+    RAD_ISSUE_N(x, m.pre0, T, brows(m.pre_f, T));
+    RAD_ISSUE_N(x, m.pre1, T, bcol(m.pre_f, 0, 1, T));
+    if (m.shared_one) RAD_ISSUE_N(x, m.shared_one, T, brows(m.mw.sgate, T));
+    RAD_ISSUE_N(x, m.rope_a, T, pos, brows(m.cs_a, g.max_ctx));
+    RAD_ISSUE_N(x, m.rope_b_step, T, pos, brows(m.cs_b, g.max_ctx));
+    if (m.tok_map)
+        RAD_ISSUE_N(x, m.tok_map, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.tmap),
+                    brows(m.ctok, T));
+
+    /* The Engram's row ids are a function of the batch's tokens alone (token_map, each Engram
+     * layer's token history), never of an activation, so every Engram layer's ngram_ids is issued
+     * here, before the first block, each into its own host buffer (rad_block_ple.h's ids() does
+     * the same). A host-site gather (the table on the disk or RAM tier) joins on the last device
+     * op that touched the host arena: these few ops, or the previous Engram layer's copy of its
+     * rows. It then reads its rows while the device runs the blocks the host has already issued;
+     * ngram_ids issued at its own layer (or device-domain rows) would make the device drain before
+     * every gather and idle through it. */
+    for (auto& L : m.layers) {
+        if (!L.e_ids) continue;
+        const int l = L.l;
+        const auto* tk = kv_batch(batch, m.tok);
+        const int32_t* tk_idx = tk ? tk->state_index : nullptr;
+        int64_t Dn = 0, DT = 0;
+        batch_split(batch, &Dn, &DT);
+        const int64_t P = S - Dn;
+        if (Dn > 0)
+            RAD_ISSUE_N(x, L.e_ids, DT, brows(m.ctok, DT), kv_cache(m.tok, l),
+                        praw(batch->cu_seqlens, RAD_I32, Dn + 1), RAD_W(L.e_mult),
+                        RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, Dn),
+                        praw(batch->ctx_lens, RAD_I32, Dn),
+                        praw(batch->num_accepted, RAD_I32, Dn), brows(L.ids, DT), RAD_NONE);
+        if (P > 0)
+            RAD_ISSUE_N(x, L.e_ids, T, brows(m.ctok, T), kv_cache(m.tok, l),
+                        praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
+                        RAD_W(L.e_vsz), RAD_W(L.e_off),
+                        praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
+                        praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
+                        RAD_NONE);
+    }
+
+    /* attention.ced_replay (DeepSeek-V4.1-Flash is a causal encoder-decoder): layers 0..cut-1 run
+     * over every prompt row, and the layer at the last kv source (the last encoder layer) runs its
+     * KV-only duty there too -- its compressor and indexer write the global KV and the selection
+     * for all rows, its window key every row's entry. The rest of that layer and the decoder half
+     * (cut+1..) then run over the step's last rows only, staged at the front of the planes they
+     * share with the encoder half. A 5,141-row chunk then costs 20*T + 20*k token-layers instead
+     * of 40*T (the gate below refuses smaller steps: a 4,096-row chunk puts R0c=1,520 below its
+     * 2,576-row tail). The tail keeps its absolute positions, so every row writes its own window
+     * slot; the band starts on a window block (`window + max_spec` rounded down) and its window
+     * operands are shifted with it -- the table row is offset by the band's first block and
+     * `used` is the band's own row count, so the kernel's read floor is the band's first row (the
+     * group's table is linear, a block a block-size positions). Rows the band does not run keep
+     * no key of these layers at all, which is the card's bounded replay: the last `window` rows --
+     * the ones a decode continues from, and the ones the sampler reads -- are computed here, and
+     * they see a full window. The selection and the candidate mask stay in their own absolute rows
+     * (the band reads and writes them at R0 + its own row). Off unless attention.ced_replay is
+     * set; decode, multi-sequence and verify steps keep the full path. */
+    /* The band's depth: the cut layer plus every layer above it reaches one more sliding window
+     * back, so an exact replay needs one window a decoder layer (measured: 2,575 rows bit-exact,
+     * window+spec 133 not). attention.ced_band_rows overrides it for experiments. */
+    const int64_t n_issue = (int64_t)m.layers.size();
+    CedBandGeom bg{};
+    int64_t wskip_ced = 0;
+    const bool ced = ced_split_gate(m, batch, wb, &bg, &wskip_ced);
+    const int64_t R0c = bg.R0c;
+    const int64_t ced_tail = bg.ced_tail;
+    const int32_t* ced_cu = nullptr;
+    if (ced) {
+        ced_cu = ced_bounds(x, m, ced_tail);
+        if (!ced_cu) {
+            rad_step_fail(x, "deepseek41: the CED band's window bounds could not be put on the card "
+                             "(no pinned host memory, or the copy failed)");
+            return;
+        }
+    }
+    const int64_t R0 = ced ? R0c : 0;   /* the band's first row */
+    /* The encoder pass runs layers 0..cut-1 whole *and* the cut layer's KV-only duty (its
+     * compressor, indexer and window store over every row) -- that is the loop bound cut+1, and
+     * the band re-enters the cut layer from `ced_cut`. Bounded at cut, that duty never ran and the
+     * band's own cut layer, srcw off, read a compressed latent and a selection for this step that
+     * nothing had written. */
+    const int64_t n_ced = ced ? (int64_t)m.ced_cut + 1 : n_issue;
+    for (int64_t p = 0, np = ced ? 2 : 1; p < np; ++p) {
+        const bool band = ced && p == 1;
+        /* The rows this pass issues and the operands that are per row of it. The band's are the
+         * tail's: absolute positions, its own {0, rows} cu_seqlens, the tail's window slots. */
+        const int64_t T = band ? ced_tail : batch->n_tok;
+        const RadOperand pos = band ? praw(batch->positions + R0, RAD_I32, T)
+                                    : praw(batch->positions, RAD_I32, batch->n_tok);
+        const RadOperand cu = band ? praw(ced_cu, RAD_I32, 2)
+                                   : praw(batch->cu_seqlens, RAD_I32, S + 1);
+        const RadOperand wslot = band ? praw(wb->slot_mapping + R0, RAD_I32, T)
+                                      : praw(wb->slot_mapping, RAD_I32, T);
+        /* The band's window table row starts at its own first block, and its `used` is its own row
+         * count: the kernel drops every key below that floor, which is the band's first row. The
+         * table itself is rebased at the sequence's first held position, not the step's, so the
+         * band's row 0 sits `used - k` positions in -- R0 only while the step starts the sequence
+         * (a single-chunk prefill); the second chunk of a longer one starts `ctx_len` higher.
+         * `wskip_ced` was validated against `seqused_h`, block alignment and `block_table_pitch`
+         * by the split gate above. */
+        const int64_t wskip = band ? wskip_ced : 0;
+        const RadOperand wbt = band ? praw2(wb->block_table + wskip, RAD_I32, S,
+                                            wb->block_table_pitch - wskip)
+                                    : praw2(wb->block_table, RAD_I32, S, wb->block_table_pitch);
+        /* The window group's table is rebased at the sequence's first held block; its seqused
+         * counts from there, and attn_sparse_sink recovers the base from it (docs/OPS.md). */
+        const RadOperand wused = band ? praw(rad_buf_ptr(x, m.ced_used), RAD_I32, S)
+                                      : praw(wb->seqused, RAD_I32, S);
+        if (band) {
+            /* The tail staged at the front, one copy a plane; the selection and the candidate mask
+             * stay in their own rows (the band reads and writes them at R0 + its own row). The gate
+             * states R0c >= ced_tail, so a copy's source and destination never overlap. */
+            RAD_ISSUE_N(x, m.ced_h_in, T, brow_slice(m.h0, R0, T, c.hc * D), brows(m.h0, T));
+            RAD_ISSUE_N(x, m.ced_p_in, T, brow_slice(m.pre_f, R0, T, c.hc), brows(m.pre_f, T));
+        }
+        /* The encoder pass's own layers (0..cut), or the band's (cut..n_issue) at its rows. */
+        for (int64_t oi = band ? (int64_t)m.ced_cut : 0; oi < (band ? n_issue : n_ced); ++oi) {
+            Layer& L = m.layers[(size_t)oi];
+
+            const int l = L.l;
+            const int64_t r = L.r;
+            /* attention.ced_replay: the cut layer's KV-only duty in the encoder pass stops before
+             * its attention; the band runs the layer whole. `srcw`: the band reads the cut layer's
+             * compressor and index keys, it does not write them again -- every row's entries are
+             * the encoder half's. The band's cut-layer indexer is skipped too: its iq/iw are
+             * band-local (rows 0..k), so scoring there would write rows 0..k's selection and
+             * candidates into m.sel/m.keep at R0+r -- for the wrong rows. The band reads that
+             * selection, it does not rebuild it. */
+            const bool kvonly = ced && !band && l == m.ced_cut;
+            const bool srcw = L.src && !band;
+            const bool idxw = band && L.src;
+            /* The band's selection and candidate rows are its own, offset to the tail's place. */
+            const int64_t Rb = band ? R0 : 0;
+            if (L.e_ids) {
+                const int64_t H = c.ple_heads;
+                /* T rows of operands; the gather's band is T * H, one table row per head per token,
+                 * read through the ids and rows as flat (rad_block_ple.h does the same). */
+                if (m.ple_group > 0)
+                    RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
+                                m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, T));
+                else
+                    RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(m.emb, T));
+                RAD_ISSUE_N(x, L.e_copy, T, brows(m.emb, T), brows(m.embd, T));
+                /* Over several ranks a one-token step row-shards the Engram projection (e_gath);
+                 * a wider step runs the replicated weight and writes its (hc + 1) * D columns of
+                 * ekv (Model::e_cols). */
+                if (L.e_gath && T == 1) {
+                    lin_issue(x, m, L.e_gemm1, 1, brows(m.embd, 1), L.e_kv_rows,
+                              m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, 1) : brows(m.ekv_part, 1));
+                    RAD_ISSUE_N(x, L.e_gath, m.e_cols, brows(m.ekv_part, 1), brows(m.ekv, 1));
+                } else {
+                    lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv,
+                              m.e_cols ? bcol(m.ekv, 0, (c.hc + 1) * D, T) : brows(m.ekv, T));
+                }
+                /* Image-span rows shut the Engram gate (model.py: engram_mask = ~image_mask). */
+                if (batch->vl_mask)
+                    RAD_ISSUE_N(x, L.e_gate_op, T, brows(m.h0, T), bcol(m.ekv, 0, c.hc * D, T),
+                                bcol(m.ekv, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T),
+                                praw(batch->vl_mask, RAD_I32, T));
+                else
+                    RAD_ISSUE_N(x, L.e_gate_op, T, brows(m.h0, T), bcol(m.ekv, 0, c.hc * D, T),
+                                bcol(m.ekv, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T));
+                RAD_ISSUE_N(x, L.e_back, T, brows(m.h1, T), brows(m.h0, T));
+            }
+            if (L.tap)
+                RAD_ISSUE_N(x, L.tap, T, brows(m.h0, T),
+                            band ? bcol_at(m.dsp.src, R0, (int64_t)m.dsp.taps.size() * D,
+                                           L.tap_col * D, D, T)
+                                 : bcol(m.dsp.src, L.tap_col * D, D, T));
+            /* Issue order of the connections' mixes (Ctx::haz_mark: a recorded pass leaves a dispatch
+             * unordered when it touches nothing in flight). Each connection's collapse reads the gates
+             * the previous connection's mix wrote, never what its own mix writes, and nothing reads a
+             * mix's output before the next mhc_post. So, same kernels on the same operands:
+             * - the collapse goes first. Where it is its own op (no fused mhc_post before it: the
+             *   first layer, after an Engram block, the attention-zero rank) the mix's second launch,
+             *   ordered anyway, is then the barrier the norm needs;
+             * - on an attention rank the attention mix goes between the output projection's groups
+             *   and attn_output_b, where its launches overlap those GEMVs instead of running nearly
+             *   alone at the layer's start; on the attention-zero rank it follows the collapse. */
+            const bool late = !m.zero;
+            const auto mix_a = [&] {
+                RAD_ISSUE_N(x, L.mix_a, T, brows(m.h0, T), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale),
+                            RAD_W(L.hc_a_base), brows(m.pre_a, T), brows(m.post, T), brows(m.comb, T));
+            };
+            const auto col_a = [&] {
+                /* The cut layer's unfused collapse+norm exists only for the band (slice 03): a step
+                 * whose split refuses must issue the stock op program, not a redundant recompute. */
+                if (L.cn_a && (l != m.ced_cut || ced))
+                    RAD_ISSUE_N(x, L.cn_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                                RAD_W(L.attn_norm), brows(m.xn, T));
+                /* 0 under pcn_a: issued for the previous post_f. The attention-zero rank's fused
+                 * form (three ranks, opted in) has collapsed already on the steps that took it. */
+                else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= kArPcnMaxRows))
+                    RAD_ISSUE_N(x, L.col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
+            };
+            col_a();
+            if (!late) mix_a();
+            if (m.zero) {
+                RAD_ISSUE_N(x, L.attn_fill, T, brows(m.attn_out, T));
+            } else {
+                if (L.norm_a)
+                    RAD_ISSUE_N(x, L.norm_a, T, brows(m.xcol, T), RAD_W(L.attn_norm), brows(m.xn, T));
+                const rad_buf cs = r > 0 ? m.cs_b : m.cs_a;
+                /* The compressor (at a kv source) and the indexer (at an index source) read xn and qrn
+                 * as the query and key chains do, and their only order with them is the compressed
+                 * angles: c_tab rewrites cs_b after the query and the window key read it, and at a
+                 * source the index query's rope reads it after. Each of their ops goes between the
+                 * query/key pairs at the first point its inputs are issued, so a recorded pass overlaps
+                 * three or four chains instead of running the compressor and the indexer alone after
+                 * the window key. Same kernels on the same operands. */
+                const bool ctail = srcw && r > 1;
+                int64_t rows = T, tpitch = 1;
+                RadOperand page = RAD_NONE, bpos = pos;
+                const auto* cb = srcw ? kv_batch(batch, m.comp[r]) : nullptr;
+                const auto* tb = ctail ? kv_batch(batch, m.tail[r]) : nullptr;
+                if (srcw) {
+                    const auto* ib = kv_batch(batch, m.index[r]);
+                    if (!cb || !ib || !cb->block_table || !ib->block_table) {
+                        rad_step_fail(x, "deepseek41: a compressed group has no block table");
+                        return;
+                    }
+                    page = praw(cb->slot_mapping, RAD_I32, T);
+                    if (ctail) {
+                        if (!tb || !tb->state_index) {
+                            rad_step_fail(x, "deepseek41: the compressor tail has no state slots");
+                            return;
+                        }
+                        tpitch = tb->state_index_pitch > 0 ? tb->state_index_pitch : 1;
+                        rows = std::min<int64_t>(m.work, (T + r - 1) / r + S);   /* the most work items */
+                        page = brows(m.page, rows);
+                        bpos = brows(m.bpos, rows);
+                    }
+                }
+                /* The query and key chains share only xn. Issued alternately, each op's predecessor
+                 * is in the other chain, so a recorded pass can leave it unordered behind it (the
+                 * tape's hazard check) and the two chains' dispatches overlap; one after the other,
+                 * every op but kv_g waits for the one before. Same kernels on the same operands. */
+                const auto q_a = [&] { lin_issue(x, m, L.q_a, T, brows(m.xn, T), L.wq_a, brows(m.qr, T)); };
+                const auto q_an = [&] { RAD_ISSUE_N(x, L.q_an, T, brows(m.qr, T), RAD_W(L.q_norm), brows(m.qrn, T)); };
+                const auto q_b = [&] {
+                    if (!kvonly) lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T));
+                };
+                const auto q_rope = [&] {
+                    if (!kvonly)
+                        RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos);
+                };
+                const auto kv_g = [&] { lin_issue(x, m, L.kv_g, T, brows(m.xn, T), L.wkv, brows(m.kv, T)); };
+                /* The window key's norm, rope and round trip: one op (kv_f) where declared, else
+                 * kv_n here and kv_rope / kv_q at the next two points. */
+                const auto kv_n = [&] {
+                    if (L.kv_f)
+                        RAD_ISSUE_N(x, L.kv_f, T, brows(m.kv, T), RAD_W(L.kv_norm), brows(m.kvn, T),
+                                    brows(cs, g.max_ctx), pos);
+                    else
+                        RAD_ISSUE_N(x, L.kv_n, T, brows(m.kv, T), RAD_W(L.kv_norm), brows(m.kvn, T));
+                };
+                const auto kv_rope = [&] {
+                    if (!L.kv_f) RAD_ISSUE_N(x, L.kv_rope, T, brows(m.kvn, T), brows(cs, g.max_ctx), pos);
+                };
+                const auto kv_q = [&] {
+                    if (L.kv_q) RAD_ISSUE_N(x, L.kv_q, T, brows(m.kvn, T));
+                };
+                const auto kv_st = [&] {
+                    RAD_ISSUE_N(x, L.kv_st, T, bcol(m.kvn, 0, hd / 2, T), bcol(m.kvn, hd / 2, hd / 2, T),
+                                wslot, kv_cache(m.win, l));
+                };
+                const auto c_gemm = [&] {
+                    if (srcw)
+                        RAD_ISSUE_N(x, L.c_gemm, T, brows(m.xn, T), RAD_W(L.comp_w),
+                                    brows(ctail ? m.kvs : m.pooled, T));
+                };
+                const auto c_work = [&] {
+                    if (ctail)
+                        RAD_ISSUE_N(x, L.c_work, T, brows(m.kvs, T), pos, cu, kv_cache(m.tail[r], l),
+                                    praw2(tb->state_index, RAD_I32, S, tpitch),
+                                    praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch), RAD_NONE,
+                                    brows(m.stage, rows * r), brows(m.page, rows), brows(m.bpos, rows),
+                                    brows(m.nc, S));
+                };
+                const auto c_pool = [&] {
+                    if (ctail)
+                        RAD_ISSUE_N(x, L.c_pool, rows, brows(m.stage, rows * r), brows(m.pooled, rows),
+                                    brows(m.page, rows));
+                };
+                const auto c_norm = [&] {
+                    if (srcw)
+                        RAD_ISSUE_N(x, L.c_norm, rows, brows(m.pooled, rows), RAD_W(L.comp_norm),
+                                    brows(m.lat, rows));
+                };
+                const auto c_tab = [&] {
+                    if (srcw) RAD_ISSUE_N(x, L.c_tab, rows, bpos, brows(m.cs_b, g.max_ctx));
+                };
+                const auto k_gemm = [&] {
+                    /* The index key GEMM is declared over `rows` and reads them: a bf16 GEMM's
+                     * rows are byte-identical to one another however many run. */
+                    if (srcw) lin_issue(x, m, L.k_gemm, rows, brows(m.lat, rows), L.ik_w, brows(m.ik, rows));
+                };
+                /* The index key's norm, rope and round trip (k_f where declared); the latent's rope and
+                 * round trip (l_f where declared); the index query's (i_f where declared). Each part
+                 * function issues the fused op at the chain's first point and nothing at the others. */
+                const auto k_norm = [&] {
+                    if (!srcw) return;
+                    if (L.k_f)
+                        RAD_ISSUE_N(x, L.k_f, rows, brows(m.ik, rows), RAD_W(L.ik_norm), brows(m.ikn, rows),
+                                    brows(m.cs_b, g.max_ctx), bpos);
+                    else
+                        RAD_ISSUE_N(x, L.k_norm, rows, brows(m.ik, rows), RAD_W(L.ik_norm), brows(m.ikn, rows));
+                };
+                const auto k_rope = [&] {
+                    if (srcw && !L.k_f) RAD_ISSUE_N(x, L.k_rope, rows, brows(m.ikn, rows), brows(m.cs_b, g.max_ctx), bpos);
+                };
+                const auto k_q = [&] {
+                    if (srcw && L.k_q) RAD_ISSUE_N(x, L.k_q, rows, brows(m.ikn, rows));
+                };
+                const auto k_st = [&] {
+                    if (srcw) RAD_ISSUE_N(x, L.k_st, rows, brows(m.ikn, rows), page, kv_cache(m.index[r], l));
+                };
+                const auto l_rope = [&] {
+                    if (!srcw) return;
+                    if (L.l_f)
+                        RAD_ISSUE_N(x, L.l_f, rows, brows(m.lat, rows), brows(m.cs_b, g.max_ctx), bpos);
+                    else
+                        RAD_ISSUE_N(x, L.l_rope, rows, brows(m.lat, rows), brows(m.cs_b, g.max_ctx), bpos);
+                };
+                const auto l_q = [&] {
+                    if (srcw && L.l_q) RAD_ISSUE_N(x, L.l_q, rows, brows(m.lat, rows));
+                };
+                const auto l_st = [&] {
+                    if (srcw) RAD_ISSUE_N(x, L.l_st, rows, brows(m.lat, rows), page, kv_cache(m.comp[r], l));
+                };
+                const auto c_tail = [&] {
+                    if (ctail && L.c_tail)
+                        RAD_ISSUE_N(x, L.c_tail, T, brows(m.kvs, T), pos, cu, kv_cache(m.tail[r], l),
+                                    praw2(tb->state_index, RAD_I32, S, tpitch));
+                };
+                const auto i_q = [&] {
+                    if (L.i_score && !idxw) lin_issue(x, m, L.i_q, T, brows(m.qrn, T), L.iq_w, brows(m.iq, T));
+                };
+                const auto i_rope = [&] {
+                    if (!L.i_score || idxw) return;
+                    if (L.i_f)
+                        RAD_ISSUE_N(x, L.i_f, T, brows(m.iq, T), brows(m.cs_b, g.max_ctx), pos);
+                    else
+                        RAD_ISSUE_N(x, L.i_rope, T, brows(m.iq, T), brows(m.cs_b, g.max_ctx), pos);
+                };
+                const auto i_qq = [&] {
+                    if (L.i_score && L.i_qq && !idxw) RAD_ISSUE_N(x, L.i_qq, T, brows(m.iq, T));
+                };
+                const auto i_w = [&] {
+                    if (L.i_score && !idxw) lin_issue(x, m, L.i_w, T, brows(m.xn, T), L.iproj, brows(m.iw, T));
+                };
+                const auto i_score = [&] {   /* the scores, the candidates and the selection */
+                    if (!L.i_score || idxw) return;
+                    const int src = c.src_of[(size_t)l];
+                    const auto* ib = kv_batch(batch, m.index[r]);
+                    const int64_t live = std::min<int64_t>(
+                        g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len + batch->max_q_len) / r + 1);
+                    const int64_t kw = keep_words(live, c.cand_block);
+                    const bool uses = c.cand >= 0 && c.cand < l;
+                    /* Run by run (index_runs()): score R rows into the plane, then select from them
+                     * before the next run overwrites it. Rows are independent, so each row's score,
+                     * candidates and selection are the whole step's. */
+                    const int64_t n = (T + m.irows - 1) / m.irows, R = (T + n - 1) / n;
+                    for (int64_t p = 0; p * R < T; ++p) {
+                        const int64_t r0 = p * R, rows = std::min(R, T - r0);
+                        const RadOperand prow = praw(batch->positions + Rb + r0, RAD_I32, rows);
+                        RAD_ISSUE_N(x, L.i_runs[(size_t)p], R, brows(m.iq, T), brows(m.iw, T),
+                                    kv_cache(m.index[r], src),
+                                    praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
+                                    bcol(m.score, 0, live, R));
+                        if (L.i_cand)
+                            RAD_ISSUE_N(x, L.i_cand, rows, bcol(m.score, 0, live, rows), prow,
+                                        bcol_at(m.keep, Rb + r0, m.kwords, 0, kw, rows));
+                        RAD_ISSUE_N(x, L.i_topk, rows, bcol(m.score, 0, live, rows),
+                                    uses ? bcol_at(m.keep, Rb + r0, m.kwords, 0, kw, rows) : RAD_NONE, prow,
+                                    brow_slice(m.sel, Rb + r0, rows, c.itopk));
+                    }
+                };
+
+                c_gemm();
+                q_a(); kv_g();
+                i_w(); c_work();
+                q_an(); kv_n();
+                i_q(); c_pool();
+                q_b(); kv_rope();
+                if (!srcw) i_rope();   /* at a source it reads the angles c_tab rewrites */
+                c_tail(); c_norm();
+                q_rope(); kv_q();
+                if (!srcw) i_qq();
+                k_gemm(); c_tab();
+                kv_st();
+                k_norm();
+                if (srcw) i_rope();
+                l_rope(); k_rope();
+                if (srcw) i_qq();
+                l_q(); k_q(); l_st(); k_st(); i_score();
+
+                if (!kvonly) {
+                if (r > 0) {
+                    const int src = c.src_of[(size_t)l];
+                    const auto* cb = kv_batch(batch, m.comp[r]);
+                    RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused,
+                                kv_cache(m.comp[r], src),
+                                praw2(cb->block_table, RAD_I32, S, cb->block_table_pitch),
+                                brow_slice(m.sel, Rb, T, c.itopk),
+                                pos, cu, RAD_W(L.sinks), brows(m.o, T));
+                } else {
+                    RAD_ISSUE_N(x, L.attn, T, brows(m.q, T), kv_cache(m.win, l), wbt, wused, RAD_NONE,
+                                RAD_NONE, RAD_NONE, pos, cu, RAD_W(L.sinks), brows(m.o, T));
+                }
+                if (L.o_f) {
+                    RAD_ISSUE_N(x, L.o_f, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
+                } else {
+                    RAD_ISSUE_N(x, L.o_rope, T, brows(m.o, T), brows(cs, g.max_ctx), pos);
+                    if (L.o_q) RAD_ISSUE_N(x, L.o_q, T, brows(m.o, T));
+                }
+                const int64_t gd = HD / m.gr;
+                for (int j = 0; j < m.gr; ++j)
+                    lin_issue(x, m, L.o_a[(size_t)j], T, bcol(m.o, j * gd, gd, T), L.wo_a[(size_t)j],
+                              bcol(m.oa, j * c.o_rank, c.o_rank, T));
+                }   /* !kvonly */
+                if (late && !kvonly) mix_a();
+                if (!kvonly) lin_issue(x, m, L.o_b, T, brows(m.oa, T), L.wo_b, brows(m.attn_out, T));
+            }
+            /* The cut layer's KV-only duty: everything past its KV writes is the band's, not the
+             * encoder pass's. */
+            if (!kvonly) {
+            /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows), and
+             * so does a steered one: the companion writer projects the sum before the post reads
+             * it. */
+            const bool cv_w = steer && L.cv_attn.op;
+            const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows && !cv_w;
+            if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
+            if (cv_w) L.cv_attn.step(x, batch, 0, T);
+            if (ar_f)
+                RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
+                            RAD_W(L.ffn_norm), brows(m.act.x, T));
+            else if (L.pcn_f)   /* post_a, col_f and norm_f in one */
+                RAD_ISSUE_N(x, L.pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
+                            RAD_W(L.ffn_norm), brows(m.act.x, T));
+            else
+                RAD_ISSUE_N(x, L.post_a, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h1, T));
+
+            /* The ffn connection's mix is likewise needed first by the next mhc_post, so the MoE block
+             * issues it (MoeQ::Beside) behind its routed and shared gate_up, where a recorded pass
+             * overlaps it with those GEMMs instead of with the collapse and the norm (or, under the
+             * fused post, with nothing). It reads h1 and writes what post_a (fused or not) has read. */
+            const auto col_f = [&] {
+                if (L.pcn_f) {
+                } else if (L.cn_f) {
+                    RAD_ISSUE_N(x, L.cn_f, T, brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T),
+                                RAD_W(L.ffn_norm), brows(m.act.x, T));
+                } else {
+                    RAD_ISSUE_N(x, L.col_f, T, brows(m.h1, T), brows(m.pre_a, T), brows(m.xcol, T));
+                    RAD_ISSUE_N(x, L.norm_f, T, brows(m.xcol, T), RAD_W(L.ffn_norm), brows(m.act.x, T));
+                }
+            };
+            col_f();
+            MixBeside mb{ &L, &m, T };
+            MoeQ::Beside bs;
+            bs.fn = mix_f_beside;
+            bs.arg = &mb;
+            if (band) {
+                /* The band's rows are its own [0, T) of the staged planes, so the block runs over
+                 * them (step_rows) and its per-row VL mask is the tail's. */
+                L.moe.vl_mask_ = batch->vl_mask ? batch->vl_mask + R0 : nullptr;
+                L.moe.step_rows(x, T, &bs);
+            } else {
+                L.moe.step(x, batch, bs);
+            }
+            /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
+            const Layer* nx = L.l + 1 < c.n_layer ? &m.layers[(size_t)L.l + 1] : nullptr;
+            /* The fused form only while the step fits its cap. A wider prefill keeps the plain op,
+             * and the MoE block has not skipped its all-reduce (ar_taken uses the same row bound). */
+            if (nx && nx->ar_pcn_a && T <= kArPcnMaxRows)
+                RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                            RAD_W(nx->attn_norm), brows(m.xn, T));
+            else if (nx && nx->pcn_a)
+                RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                            RAD_W(nx->attn_norm), brows(m.xn, T));
+            else if (!nx && m.pcn_fin)
+                RAD_ISSUE_N(x, m.pcn_fin, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                            RAD_W(m.final_gain), brows(m.final_hidden, T));
+            else
+                RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                            brows(m.comb, T), brows(m.h0, T));
+            /* GLP's fold site, then the collapse + norm again where a fused post already read the
+             * streams (step() carries the same steered pair). */
+            if (steer && L.cv_fold) {
+                RAD_ISSUE_N(x, L.cv_fold, T, brows(m.h0, T), praw(L.cv_dir, RAD_F32, D),
+                            praw((const int32_t*)rad_buf_ptr(x, m.cv_on), RAD_I32, T));
+                if (!nx) {
+                    fin_redo = m.pcn_fin != 0;
+                } else if (nx->cv_cn) {
+                    RAD_ISSUE_N(x, nx->cv_cn, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                                RAD_W(nx->attn_norm), brows(m.xn, T));
+                } else if (m.zero && nx->ar_pcn_a && T <= kArPcnMaxRows) {
+                    RAD_ISSUE_N(x, nx->col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
+                }
+            }
+            }   /* !kvonly */
+        }
+    }   /* the pass: the encoder half at every row, then the decoder band at the tail's */
+
+    /* attention.ced_replay: the band's final norm (the layer loop's last branch issues the fused one at
+     * the band's rows; these are the unfused fallbacks) and the tail's hidden states moved back to
+     * their own rows, where the gather reads them (out_ids are absolute row ids). */
+    const int64_t Tf = ced ? ced_tail : T;
+    if (m.pcn_fin && !fin_redo) {
+    } else if (m.cn_fin) {
+        RAD_ISSUE_N(x, m.cn_fin, Tf, brows(m.h0, Tf), brows(m.pre_f, Tf), brows(m.xcol, Tf),
+                    RAD_W(m.final_gain), brows(m.final_hidden, Tf));
+    } else {
+        RAD_ISSUE_N(x, m.contract, Tf, brows(m.h0, Tf), brows(m.pre_f, Tf), brows(m.xcol, Tf));
+        RAD_ISSUE_N(x, m.fnorm, Tf, brows(m.xcol, Tf), RAD_W(m.final_gain), brows(m.final_hidden, Tf));
+    }
+    if (ced)
+        RAD_ISSUE_N(x, m.ced_h_out, ced_tail, brows(m.final_hidden, ced_tail),
+                    brow_slice(m.final_hidden, R0, ced_tail, D));
+    if (batch->n_out > 0) {
+        RAD_ISSUE_N(x, m.gather, batch->n_out, brows(m.final_hidden, T),
+                    praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.logit_input, batch->n_out));
+        RAD_ISSUE_N(x, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
+                    brows(m.logits, batch->n_out));
+    }
+}
+
+
+/* Whether step() routes a pass to step_ced(): a single-chunk prefill when the model's shape
+ * admits the encoder/decoder split, the attention world covers every rank and the pass asks for
+ * at most one sampled row. rad_arch_pass_key mirrors this predicate: step_ced issues the band's
+ * bounds outside the op graph, so such a pass must run live (key 0). */
+static bool ced_prefill_dispatch(const Model& m, const RadBatch* batch) {
+    return batch && m.ced && m.ced_cut > 0 && m.aw == m.g.world && batch->n_tok > 1024 &&
+           batch->n_out <= 1;
+}
+
 static void step(RadCtx* x, const RadBatch* batch) {
     auto& m = *models[rad_rank(x)];
+    /* The CED prefill keeps the 2.7 encoder/decoder split; decode stays on the 2.9 step. */
+    /* The split assumes the attention world covers every rank (m.aw == m.g.world): at TP3 the
+     * attention-zero rank would otherwise take step_ced alone while the attention ranks take the
+     * full step, diverging on collective payloads/order. */
+    if (ced_prefill_dispatch(m, batch)) {
+        step_ced(x, batch);
+        return;
+    }
     /* A drafter pass: the sign gives the kind (rad_runtime.h); zero is a trunk step. */
     if (batch->draft_pass != 0) {
         if (!m.dsp.on) {
@@ -3642,6 +4457,27 @@ static void step(RadCtx* x, const RadBatch* batch) {
     }
 }
 
+/* rad_arch_pass_key. A pass that step() routes to step_ced() and that actually takes the CED
+ * split issues the band's bounds outside the op graph: ced_bounds() writes the pinned host
+ * triplet and enqueues its H2D copies on the step's stream, but a recorded pass skips
+ * arch_step() on replay, so those copies are not refreshed (and the pinned source can change
+ * under a later live step). Such a pass must run live every time, so it returns 0. A fallback
+ * pass -- one that runs step_ced()'s full path or step()'s stock path -- issues no band bounds
+ * and keeps its tape: 1 is the normal key. */
+static uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t*) {
+    if (!c || !batch) return 0;
+    const int rank = rad_rank(c);
+    if (rank < 0 || rank >= MAX_RANKS || !models[rank]) return 0;
+    const Model& m = *models[rank];
+    /* step()'s dispatch to step_ced(): a single-chunk prefill when the model's shape admits the
+     * encoder/decoder split and the attention world covers every rank. */
+    if (!ced_prefill_dispatch(m, batch)) return 1;
+    /* Only step_ced()'s exact split gate needs the live pass; a multi-seq, mixed, draft/encoder,
+     * sub-band or refused-wskip/tap prefill stays keyed. */
+    const RadKVGroupBatch* wb = kv_batch(batch, m.win);
+    return ced_split_gate(m, batch, wb, nullptr, nullptr) ? 0 : 1;
+}
+
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     /* --kv-cache-dtype fp8: the compressed latent and index keys as exact E4M3 entries (declare) */
@@ -3680,4 +4516,8 @@ RAD_ARCH_CHAT_FORMAT(deepseek41)
 RAD_ARCH_PLUGIN(deepseek41, "deepseek41", "", "0.1.0",
                 "DeepSeek-V4.1: hyper-connection streams, window + sparse compressed latent "
                 "attention, sqrt(softplus) MoE, Engram")
+extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
+                                      const int32_t* used_max_h) {
+    return deepseek41::pass_key(c, batch, used_max_h);
+}
 #endif
