@@ -737,6 +737,7 @@ __device__ __forceinline__ void halo_gemm_i8a8_body(
     constexpr int UG = SB / 128;                       // 128-K units a scale group
     const int Kb = K / SK, kbase = ks * Kb;
     const int ngroups = Kb / 128, nkb = K / SB;
+    const int half = UG > 1 ? (((ns >> 4) ^ ks) & 1) : 0;
     const float wsc0 = nlive ? 1.0f : 0.0f;
 
     const uint8_t* Ap[MT];
@@ -761,7 +762,7 @@ __device__ __forceinline__ void halo_gemm_i8a8_body(
      * registers would cost them occupancy. */
     struct Grp { uint4 lo2[4], hi2[4], av[8]; float wsc, asc[8]; };
     auto load = [&](Grp& q, int g) {
-        const int k0 = g * 128, gabs = (kbase / 128 + g) / UG;
+        const int k0 = (g ^ half) * 128, gabs = (kbase / 128 + g) / UG;
         q.wsc = wsc0 * __uint_as_float(
             (uint32_t)Ws[((size_t)(ns >> 4) * nkb + gabs) * 16 + slot] << 16);
 #pragma unroll
@@ -813,7 +814,7 @@ __device__ __forceinline__ void halo_gemm_i8a8_body(
 #pragma unroll
     for (int t = 0; t < MT; ++t) tmp[t] = (v8i_)0;
     for (int g = 0; g < ngroups; ++g) {
-        const int k0 = g * 128;
+        const int k0 = (g ^ half) * 128;
         const int gabs = (kbase / 128 + g) / UG;
         /* A lane's fragments of one 64-wide chunk are two contiguous 32-byte runs (low and high
          * halves, 512 bytes apart): four 16-byte loads serve the chunk's four k steps. */
@@ -964,7 +965,16 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
     const int rot = ROT ? (ts % (ng / UG)) * UG : 0;
-    auto gmap = [&](int g) { return g + rot < ng ? g + rot : g + rot - ng; };
+    /* At SB=256 (UG=2), rotating in 256-column steps shifts by 4,096 B (an exact multiple of the
+     * 16-channel x 256 B interleave), leaving every wave hammering the same 8 channels at once.
+     * Flipping the two 128-wide halves of each 256-column scale group on odd (tile ^ split) waves
+     * spreads loads across all 16 channels while keeping the exact bit-identical int32 group sum
+     * and fmaf fold order (even when ROT == 0). */
+    const int half = UG > 1 ? ((ts ^ ks) & 1) : 0;
+    auto gmap = [&](int g) {
+        const int r = g + rot < ng ? g + rot : g + rot - ng;
+        return r ^ half;
+    };
     auto load = [&](Slot& s, int g) {
         const int k0 = kbase + gmap(g) * 128, gabs = k0 / SB;
         const uint8_t* ch = wt + (size_t)(k0 >> 6) * 1024;
@@ -1034,7 +1044,7 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
                         part[m] = t;
                     }
                 }
-                if (UG == 1 || ((kbase / 128 + gmap(g)) % UG) == UG - 1) {
+                if (UG == 1 || (g & (UG - 1)) == UG - 1) {
 #pragma unroll
                     for (int m = 0; m < MR; ++m) {
                         const int sum = part[m] + __shfl_xor(part[m], 16, 32);
