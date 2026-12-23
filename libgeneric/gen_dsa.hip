@@ -1,5 +1,6 @@
 #include <hip/hip_runtime.h>
 #include "gen_common.h"
+#include "gen_chain.h"
 #include "gen_fwht.h"
 #include <climits>
 
@@ -9,8 +10,8 @@ __device__ __forceinline__ uint32_t gen_e4m3_pack4(float a, float b, float c, fl
 }
 
 namespace {
-__global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, long xp, long qp,
-                                 long sp, int rows) {
+__device__ __forceinline__ void dsa_query_body(const uint16_t* x, uint8_t* q, float* scale,
+                                               long xp, long qp, long sp, int rows) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= rows) return;
     float v[4];
@@ -37,6 +38,13 @@ __global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, lo
         for (int d = 0; d < 4; ++d) dst[d] = (uint8_t)(packed >> (8 * d));
     }
 }
+template <class CH = GenUnchained>
+__global__ void dsa_query_kernel(const uint16_t* x, uint8_t* q, float* scale, long xp, long qp,
+                                 long sp, int rows) {
+    if constexpr (CH::on) gen_chain_wait();
+    dsa_query_body(x, q, scale, xp, qp, sp, rows);
+    if constexpr (CH::on) gen_chain_done();
+}
 int query_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     RadTensor x = a->t[0];
@@ -56,15 +64,20 @@ int query_body(const RadArgs* a, RadStream stream) {
         s.shape[1] != 1 || x.stride[1] != 1 || q.stride[1] != 1 || s.stride[1] != 1 ||
         x.stride[0] < 128 || q.stride[0] < 128 || s.stride[0] < 1)
         return RAD_E_SHAPE;
-    return GEN_EMIT(stream, dsa_query_kernel, dim3((x.shape[0] + 3) / 4), dim3(128), 0,
+    /* Chain at decode/verify heights (up to 32 tokens x 64 index heads = 2048 rows). */
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && x.shape[0] <= 2048;
+    return GEN_EMIT(stream,
+                    (chain ? dsa_query_kernel<r4dchain> : dsa_query_kernel<GenUnchained>),
+                    dim3((x.shape[0] + 3) / 4), dim3(128), 0,
                     (const uint16_t*)x.data, (uint8_t*)q.data, (float*)s.data, x.stride[0],
                     q.stride[0], s.stride[0], (int)x.shape[0]);
 }
 
 /* One wave per pool: all softmax channels and the full Hadamard stay in registers. */
-__global__ void dsa_pool_kernel(const uint16_t* kg, const float* ape, uint8_t* q, float* scale,
-                                const int* page, uint8_t* cache, long kp, long ap, long qp, long sp,
-                                long pp, long cp, int rows, int pages) {
+__device__ __forceinline__ void dsa_pool_body(const uint16_t* kg, const float* ape, uint8_t* q,
+                                              float* scale, const int* page, uint8_t* cache,
+                                              long kp, long ap, long qp, long sp, long pp, long cp,
+                                              int rows, int pages) {
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= rows) return;
     float v[4];
@@ -115,6 +128,14 @@ __global__ void dsa_pool_kernel(const uint16_t* kg, const float* ape, uint8_t* q
         }
     }
 }
+template <class CH = GenUnchained>
+__global__ void dsa_pool_kernel(const uint16_t* kg, const float* ape, uint8_t* q, float* scale,
+                                const int* page, uint8_t* cache, long kp, long ap, long qp, long sp,
+                                long pp, long cp, int rows, int pages) {
+    if constexpr (CH::on) gen_chain_wait();
+    dsa_pool_body(kg, ape, q, scale, page, cache, kp, ap, qp, sp, pp, cp, rows, pages);
+    if constexpr (CH::on) gen_chain_done();
+}
 int pool_body(const RadArgs* a, RadStream stream) {
     if (gen_geti_or(a, "block_size", 4) != 4) return RAD_E_SHAPE;
     if (!a || a->n_t < 4) return RAD_E_INVAL;
@@ -138,8 +159,10 @@ int pool_body(const RadArgs* a, RadStream stream) {
         q.stride[1] != 1 || s.stride[1] != 1 || kg.stride[0] < 256 || ape.stride[0] < 128 ||
         q.stride[0] < 128 || s.stride[0] < 1)
         return RAD_E_SHAPE;
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(q.shape[0]);
     return GEN_EMIT(
-        stream, dsa_pool_kernel, dim3((q.shape[0] + 3) / 4), dim3(128), 0, (const uint16_t*)kg.data,
+        stream, (chain ? dsa_pool_kernel<r4dchain> : dsa_pool_kernel<GenUnchained>),
+        dim3((q.shape[0] + 3) / 4), dim3(128), 0, (const uint16_t*)kg.data,
         (const float*)ape.data, (uint8_t*)q.data, (float*)s.data,
         page ? (const int*)page->data : nullptr, cache ? (uint8_t*)cache->data : nullptr,
         kg.stride[0], ape.stride[0], q.stride[0], s.stride[0], page ? page->stride[0] : 0,

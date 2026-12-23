@@ -659,23 +659,26 @@ __device__ __forceinline__ void router_topk_row(
     }
 }
 
-template <uint32_t NW, uint32_t MAXOWN>
+template <uint32_t NW, uint32_t MAXOWN, class CH = GenUnchained>
 __global__ __launch_bounds__(NW * kWave) void router_topk_kernel(
     const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
     uint32_t M, uint32_t n_expert, uint32_t top_k, uint32_t lg_ld, int norm) {
+    if constexpr (CH::on) gen_chain_wait();
     const uint32_t wave = threadIdx.x / kWave, lane = threadIdx.x % kWave;
     const uint32_t m = blockIdx.x * NW + wave;
-    if (m >= M) return;
-    router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, lane,
-                            SlotSink{nullptr, 0, 0, Protect{}});
+    if (m < M)
+        router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, lane,
+                                SlotSink{nullptr, 0, 0, Protect{}});
+    if constexpr (CH::on) gen_chain_done();
 }
 
-template <uint32_t MAXOWN, uint32_t NW>
+template <uint32_t MAXOWN, uint32_t NW, class CH = GenUnchained>
 __global__ __launch_bounds__(NW * kWave) void router_topk_scatter_kernel(
     const uint16_t* __restrict__ lg, int32_t* __restrict__ ids, uint16_t* __restrict__ w,
     int32_t* __restrict__ sorted, int32_t* __restrict__ off, int32_t* __restrict__ cnt,
     uint32_t M, uint32_t n_expert, uint32_t n_local, uint32_t top_k, uint32_t lg_ld, int norm,
     int32_t base, Protect prot) {
+    if constexpr (CH::on) gen_chain_wait();
     __shared__ ScatterLds<NW> sl;
     const uint32_t wave = threadIdx.x / kWave, lane = threadIdx.x % kWave;
     for (uint32_t e = threadIdx.x; e < n_local; e += blockDim.x) sl.cnt[e] = 0;
@@ -684,6 +687,7 @@ __global__ __launch_bounds__(NW * kWave) void router_topk_scatter_kernel(
         router_topk_row<MAXOWN>(lg, ids, w, m, n_expert, top_k, lg_ld, norm, lane, snk);
     __syncthreads();
     scatter_small_place(sorted, off, cnt, M * top_k, n_local, sl);
+    if constexpr (CH::on) gen_chain_done();
 }
 
 constexpr uint32_t scatter_waves(uint32_t M) { return M <= 8 ? 8u : M <= 16 ? 16u : 32u; }
@@ -1026,17 +1030,25 @@ extern "C" int gen_rad_router_topk(const RadArgs* a, RadStream s) {
 
     constexpr uint32_t NW = 4;
     const dim3 grid((unsigned)((M + NW - 1) / NW)), blk(NW * kWave);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(M);
+    int rc;
     if (n_expert <= (long long)(8 * kWave))
-        hipLaunchKernelGGL((router_topk_kernel<NW, 8>), grid, blk, 0, (hipStream_t)s,
-                           (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
-                           (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
-                           (int)norm);
+        rc = GEN_EMIT(s,
+                      (chain ? router_topk_kernel<NW, 8, r4dchain>
+                             : router_topk_kernel<NW, 8, GenUnchained>),
+                      grid, blk, 0,
+                      (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
+                      (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
+                      (int)norm);
     else
-        hipLaunchKernelGGL((router_topk_kernel<NW, 16>), grid, blk, 0, (hipStream_t)s,
-                           (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
-                           (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
-                           (int)norm);
-    return hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
+        rc = GEN_EMIT(s,
+                      (chain ? router_topk_kernel<NW, 16, r4dchain>
+                             : router_topk_kernel<NW, 16, GenUnchained>),
+                      grid, blk, 0,
+                      (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,
+                      (uint32_t)M, (uint32_t)n_expert, (uint32_t)top_k, (uint32_t)lg_ld,
+                      (int)norm);
+    return rc == RAD_OK && hipGetLastError() == hipSuccess ? RAD_OK : GEN_NO(RAD_E_DEVICE);
 }
 
 extern "C" int gen_rad_router_topk_scatter(const RadArgs* a, RadStream s) {
@@ -1080,8 +1092,12 @@ extern "C" int gen_rad_router_topk_scatter(const RadArgs* a, RadStream s) {
     if (gen_numel(off) < n_local + 1 || gen_numel(cnt) < n_local) return GEN_NO(RAD_E_SHAPE);
 
     const uint32_t nw = scatter_waves((uint32_t)M);
+    const bool chain = gen_geti_or(a, "chain", 0) != 0;
 #define GEN_RTS_L(OWN, NWV)                                                                     \
-    GEN_EMIT(s, (router_topk_scatter_kernel<OWN, NWV>), dim3(1), dim3((NWV) * kWave), 0,        \
+    GEN_EMIT(s,                                                                                 \
+             (chain ? router_topk_scatter_kernel<OWN, NWV, r4dchain>                            \
+                    : router_topk_scatter_kernel<OWN, NWV, GenUnchained>),                      \
+             dim3(1), dim3((NWV) * kWave), 0,                                                   \
              (const uint16_t*)lg->data, (int32_t*)ids->data, (uint16_t*)w->data,                \
              (int32_t*)sorted->data, (int32_t*)off->data, (int32_t*)cnt->data, (uint32_t)M,     \
              (uint32_t)n_expert, (uint32_t)n_local, (uint32_t)top_k, (uint32_t)lg_ld, (int)norm,\

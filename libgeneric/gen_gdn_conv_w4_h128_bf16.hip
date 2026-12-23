@@ -16,6 +16,7 @@
 // starting at the slot the last accepted token left, and rewrites the buffer shifted by one.
 #include "gen_plugin.h"
 #include "gen_common.h"
+#include "gen_chain.h"
 
 #include <hip/hip_runtime.h>
 
@@ -263,17 +264,17 @@ static int cp_prep_launch(
 }
 
 template <int HPB, typename WT>
-__global__ __launch_bounds__(HPB * 32)
-void gen_gdn_conv_update_kernel(const unsigned short* __restrict__ x, long xpitch,
-                                const WT* __restrict__ wgt,
-                                const unsigned short* __restrict__ bias,
-                                unsigned short* __restrict__ cstate,
-                                long cs_seq, long cs_dim, long cs_tok, int state_len_max,
-                                const int* __restrict__ cache_idx, long ci_stride,
-                                const int* __restrict__ naccept,
-                                unsigned short* __restrict__ q, unsigned short* __restrict__ k,
-                                unsigned short* __restrict__ v,
-                                const int* __restrict__ cu, int H, int Hg, int maxq)
+__device__ __forceinline__ void gen_gdn_conv_update_body(
+    const unsigned short* __restrict__ x, long xpitch,
+    const WT* __restrict__ wgt,
+    const unsigned short* __restrict__ bias,
+    unsigned short* __restrict__ cstate,
+    long cs_seq, long cs_dim, long cs_tok, int state_len_max,
+    const int* __restrict__ cache_idx, long ci_stride,
+    const int* __restrict__ naccept,
+    unsigned short* __restrict__ q, unsigned short* __restrict__ k,
+    unsigned short* __restrict__ v,
+    const int* __restrict__ cu, int H, int Hg, int maxq)
 {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int n = blockIdx.x;
@@ -384,12 +385,31 @@ void gen_gdn_conv_update_kernel(const unsigned short* __restrict__ x, long xpitc
 #undef CU_TOKEN_BODY
 }
 
+template <int HPB, typename WT, class CH = GenUnchained>
+__global__ __launch_bounds__(HPB * 32)
+void gen_gdn_conv_update_kernel(const unsigned short* __restrict__ x, long xpitch,
+                                const WT* __restrict__ wgt,
+                                const unsigned short* __restrict__ bias,
+                                unsigned short* __restrict__ cstate,
+                                long cs_seq, long cs_dim, long cs_tok, int state_len_max,
+                                const int* __restrict__ cache_idx, long ci_stride,
+                                const int* __restrict__ naccept,
+                                unsigned short* __restrict__ q, unsigned short* __restrict__ k,
+                                unsigned short* __restrict__ v,
+                                const int* __restrict__ cu, int H, int Hg, int maxq) {
+  if constexpr (CH::on) gen_chain_wait();
+  gen_gdn_conv_update_body<HPB, WT>(x, xpitch, wgt, bias, cstate, cs_seq, cs_dim, cs_tok,
+                                    state_len_max, cache_idx, ci_stride, naccept, q, k, v,
+                                    cu, H, Hg, maxq);
+  if constexpr (CH::on) gen_chain_done();
+}
+
 template <typename WT>
 static int cu_update_launch(
     const void* x, long xpitch, const void* wgt, const void* bias, void* cstate,
     long cs_seq, long cs_dim, long cs_tok, int state_len_max, const void* cache_idx,
     long ci_stride, const void* num_accepted, void* q, void* k, void* v, const void* cu,
-    int N, int H, int Hg, int K, int V, int width, int max_query_len, void* stream)
+    int N, int H, int Hg, int K, int V, int width, int max_query_len, void* stream, bool chain)
 {
   if (K != CP_HD || V != CP_HD || width != CP_W) return -1;
   const int units = 2 * Hg + H;
@@ -397,8 +417,12 @@ static int cu_update_launch(
   while (hpb > 1 && (Hg % hpb || H % hpb)) hpb >>= 1;
   while (hpb > 1 && (long)N * (units / hpb) < 256) hpb >>= 1;
   dim3 grid(N, units / hpb), blk(hpb * 32);
+  int emit_rc = RAD_OK;
 #define CU_LAUNCH(P)                                                                          \
-  hipLaunchKernelGGL((gen_gdn_conv_update_kernel<P, WT>), grid, blk, 0, (hipStream_t)stream,  \
+  emit_rc = GEN_EMIT((RadStream)stream,                                                       \
+                     (chain ? gen_gdn_conv_update_kernel<P, WT, r4dchain>                     \
+                            : gen_gdn_conv_update_kernel<P, WT, GenUnchained>),               \
+                     grid, blk, 0,                                                            \
                      (const unsigned short*)x, xpitch, (const WT*)wgt,                        \
                      (const unsigned short*)bias, (unsigned short*)cstate, cs_seq, cs_dim,    \
                      cs_tok, state_len_max, (const int*)cache_idx, ci_stride,                 \
@@ -411,6 +435,7 @@ static int cu_update_launch(
     default: CU_LAUNCH(1); break;
   }
 #undef CU_LAUNCH
+  if (emit_rc != RAD_OK) return 1;
   return (int)hipGetLastError();
 }
 
@@ -545,10 +570,11 @@ extern "C" int gen_rad_gdn_conv_update(const RadArgs* a, RadStream s) {
     const long long mql = state_len_max - (width - 2);
     if (width < 2 || mql < 1) return GEN_NO(RAD_E_SHAPE);
 
+    const bool chain = gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(T);
     return GEN_RAW(update(
         x->data, (long)xpitch, w->data, b ? b->data : nullptr, cst->data,
         (long)cst->stride[0], (long)cst->stride[1], (long)cst->stride[2],
         (int)state_len_max, sidx->data, (long)sidx->stride[0],
         nacc ? nacc->data : nullptr, q->data, k->data, v->data, cu->data,
-        N, (int)H, (int)Hg, (int)K, (int)V, width, (int)mql, s));
+        N, (int)H, (int)Hg, (int)K, (int)V, width, (int)mql, s, chain));
 }
