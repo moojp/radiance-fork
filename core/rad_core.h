@@ -1681,6 +1681,9 @@ struct Config {
      * them (HuggingFace's skip_special_tokens=False for just these). For a model whose output
      * format is built from control tokens, e.g. Unlimited-OCR's <td>/<tr> table cells. */
     std::vector<std::string> keep_tokens;
+    /* --grammar-mask-mib: the most host memory one compiled grammar's token masks may take. A
+     * grammar that needs more is refused; compile work and the grammar cache scale with it. */
+    int64_t     grammar_mask_mib = 64;
     /* --reasoning-format auto|none: `auto` returns a reasoning block as reasoning_content, `none`
      * leaves it inline in content for a client that reads it there. */
     std::string reasoning_format = "auto";

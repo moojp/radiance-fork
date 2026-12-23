@@ -39,10 +39,15 @@ void throw_set_limit() {
                     " stack elements at one position");
 }
 
+std::string mask_limit_hint(size_t plan_bytes) {
+    return " (--grammar-mask-mib, currently " + std::to_string(plan_bytes >> 20) +
+           " MiB; raise it to serve this grammar)";
+}
+
 void OpWork::over() const {
     if (compile)
         throw GbnfLimit("compiling the grammar's token mask plan needs more than " +
-                        std::to_string(limit) + " units of work");
+                        std::to_string(limit) + " units of work" + mask_limit_hint(plan_bytes));
     throw GbnfLimit("the grammar needs more than " + std::to_string(limit) +
                     " units of stack work at one position");
 }
@@ -312,6 +317,7 @@ struct VocabGbnf {
     LruList    lru;
     size_t     max_entries  = kDefaultMaxPrograms;
     size_t     max_bytes    = gbnf::kMaxPinnedBytes;
+    gbnf::PlanLimits plan_limits;
     size_t     pinned_bytes = 0;
     uint64_t   hits         = 0;
     uint64_t   misses       = 0;
@@ -1292,6 +1298,15 @@ void gbnf_cache_configure(const VocabView* vocab, size_t max_entries, size_t max
     cache_trim(C);
 }
 
+void gbnf_limits_configure(const VocabView* vocab, size_t max_plan_bytes) {
+    if (!vocab) return;
+    VocabGbnf& C = gbnf_cache_for(vocab);
+    std::lock_guard<std::mutex> lk(C.mu);
+    C.plan_limits = gbnf::PlanLimits::for_bytes(max_plan_bytes);
+    C.max_bytes   = std::max(gbnf::kMaxPinnedBytes, 4 * max_plan_bytes);
+    cache_trim(C);
+}
+
 void gbnf_cache_clear(const VocabView* vocab) {
     if (!vocab) return;
     VocabGbnf& C = gbnf_cache_for(vocab);
@@ -1397,8 +1412,13 @@ static int program_for_impl(const std::string& text, const std::string& root,
     }
 
     gbnf::PlanStats ps;
+    gbnf::PlanLimits limits;
+    {
+        std::lock_guard<std::mutex> lk(C.mu);
+        limits = C.plan_limits;
+    }
     const int bs = gbnf::plan_build(p->rules, sym->second, vocab_index_for(vocab), &names,
-                                    &p->plan, &ps, err);
+                                    limits, &p->plan, &ps, err);
     if (bs < 0) return bs;
 
     GbnfProgramInfo& info = p->info;

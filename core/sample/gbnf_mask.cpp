@@ -48,7 +48,7 @@
  * with one binary search, making a restrictive state cheap even at the widest node.
  *
  * Refusal. A grammar whose keys cannot be made small within kMaxKeyDepth frames (token reach
- * depends on unbounded parse depth), or whose plan exceeds kMaxCompileWork, kMaxPlanBytes or the
+ * depends on unbounded parse depth), or whose plan exceeds its PlanLimits or the
  * stack-set bound, is refused at compile time, naming the rule where possible, rather than served
  * with slow masks. Grammars from chat templates and the JSON Schema converter are not affected.
  */
@@ -1654,8 +1654,8 @@ private:
 }  /* namespace */
 
 int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const VocabIndex>& vxp,
-               const std::vector<std::string>* rule_names, MaskPlanPtr* out, PlanStats* stats,
-               std::string* err) {
+               const std::vector<std::string>* rule_names, const PlanLimits& limits,
+               MaskPlanPtr* out, PlanStats* stats, std::string* err) {
     const auto t0 = std::chrono::steady_clock::now();
     MaskPlanPtr pp(new MaskPlan());
     MaskPlan& P = *pp;
@@ -1665,8 +1665,9 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
     PlanStats& st = P.stats;
 
     OpWork work;
-    work.limit = kMaxCompileWork;
+    work.limit = limits.work;
     work.compile = true;
+    work.plan_bytes = limits.bytes;
 
     Grammar G(R, root);
     /* The longest token in code points: how far any mask can see into the grammar. */
@@ -1762,10 +1763,10 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
         }
         kpos[(size_t)ki] = {};
         st.bytes += sizeof(KeyNode);
-        if (st.bytes > kMaxPlanBytes) {
+        if (st.bytes > limits.bytes) {
             if (err)
                 *err = "the grammar's precomputed masks need more than " +
-                       std::to_string(kMaxPlanBytes >> 20) + " MiB";
+                       std::to_string(limits.bytes >> 20) + " MiB" + mask_limit_hint(limits.bytes);
             return RAD_E_UNSUPPORTED;
         }
     }

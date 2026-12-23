@@ -322,6 +322,10 @@ bool     gbnf_program_matches(const GbnfProgram& p, const VocabView* vocab,
 /* Compiled-grammar program LRU cache inspection and bounds (per vocabulary). */
 GbnfCacheStats gbnf_cache_stats(const VocabView* vocab);
 void           gbnf_cache_configure(const VocabView* vocab, size_t max_entries, size_t max_bytes);
+/* The most bytes one grammar's precomputed masks may hold (--grammar-mask-mib; 64 MiB until set).
+ * The work a compile may do rises in proportion above the default, and the cache holds at least
+ * four grammars of this size. Call before serving: programs already compiled stay. */
+void           gbnf_limits_configure(const VocabView* vocab, size_t max_plan_bytes);
 void           gbnf_cache_clear(const VocabView* vocab);
 
 /* Build the vocabulary index every grammar's plan is compiled against, if not built yet. Call

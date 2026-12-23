@@ -73,10 +73,30 @@ inline constexpr uint64_t kMaxOpWork = 1ull << 29;
  * thread, never the scheduler thread; a grammar past this is refused within a few seconds. */
 inline constexpr uint64_t kMaxCompileWork = 1ull << 32;
 
-/* Bytes one compiled plan may hold (precomputed masks and remainder tries), i.e. what one cached
- * grammar may cost the process. On a quarter-million-piece vocabulary a 200-tool grammar holds
- * about 16 MiB, and a string bounded past the longest token about 40 MiB. */
+/* Default bytes one compiled plan may hold (precomputed masks and remainder tries), i.e. what one
+ * cached grammar may cost the process; --grammar-mask-mib sets it (gbnf_limits_configure). On a
+ * quarter-million-piece vocabulary a 200-tool grammar holds about 16 MiB, and a string bounded past
+ * the longest token about 40 MiB; several such strings in one schema pass 100 MiB. */
 inline constexpr size_t kMaxPlanBytes = 64ull << 20;
+
+/* What compiling one plan may cost. A plan's bytes and the work that builds them grow together, so
+ * one setting raises both; a mask size below the default leaves the work at its default. */
+struct PlanLimits {
+    size_t   bytes = kMaxPlanBytes;
+    uint64_t work  = kMaxCompileWork;
+
+    static PlanLimits for_bytes(size_t bytes) {
+        PlanLimits l;
+        l.bytes = bytes;
+        if (bytes > kMaxPlanBytes)
+            l.work = (uint64_t)((double)kMaxCompileWork * ((double)bytes / (double)kMaxPlanBytes));
+        return l;
+    }
+};
+
+/* " (--grammar-mask-mib, currently 64 MiB; raise it to serve this grammar)", for the refusals the
+ * setting lifts. */
+std::string mask_limit_hint(size_t plan_bytes);
 
 /* Total bytes of the programs a vocabulary's cache pins, alongside its pin count. Bounds only
  * programs no request holds; a held program is always kept. */
@@ -103,6 +123,7 @@ struct OpWork {
     uint64_t used    = 0;
     uint64_t limit   = kMaxOpWork;
     bool     compile = false;
+    size_t   plan_bytes = kMaxPlanBytes;   /* compile only: the mask size `limit` came from */
 
     void add(uint64_t n) {
         used += n;
@@ -343,11 +364,11 @@ using MaskPlanPtr = std::unique_ptr<MaskPlan, MaskPlanDeleter>;
 
 /* Build the plan for a grammar whose rules are final. Returns RAD_OK, or RAD_E_UNSUPPORTED with
  * the reason in *err (naming the rule from `rule_names`, by rule id, where possible) when the
- * masks cannot be precomputed within the bounds above. Throws GbnfLimit or std::bad_alloc, which
+ * masks cannot be precomputed within `limits` and the bounds above. Throws GbnfLimit or std::bad_alloc, which
  * the caller turns into a status. */
 int plan_build(const GbnfRuleSet& rules, uint32_t root, const std::shared_ptr<const VocabIndex>& vx,
-               const std::vector<std::string>* rule_names, MaskPlanPtr* out, PlanStats* stats,
-               std::string* err);
+               const std::vector<std::string>* rule_names, const PlanLimits& limits,
+               MaskPlanPtr* out, PlanStats* stats, std::string* err);
 
 /* The mask for a stack set, bit set = admissible; `n_words` covers the vocabulary. Returns
  * RAD_OK, or RAD_E_STATE if no token is admissible; throws GbnfLimit past the per-operation

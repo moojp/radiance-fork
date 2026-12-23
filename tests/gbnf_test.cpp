@@ -1252,6 +1252,38 @@ TEST(gbnf_dead_and_complete_states_agree_with_the_oracle) {
     CHECK_EQ(t.mismatches, 0);
 }
 
+/* --grammar-mask-mib: a grammar past the mask size is refused with the option and its value in the
+ * message, and the same grammar compiles once the size is raised. */
+TEST(gbnf_the_mask_size_is_configurable_and_named_when_it_refuses) {
+    auto bv = bpe_like(37, 1500);
+    std::string g = "root ::= ";
+    for (int i = 0; i < 40; ++i)
+        g += "\"k" + std::to_string(i) + "\" [^" + std::string(1, (char)('a' + i % 26)) + "]{0,200} ";
+    g += "\n";
+    std::shared_ptr<const GbnfProgram> p;
+    std::string err;
+    gbnf_limits_configure(&bv->v, 1ull << 20);
+    CHECK_EQ(gbnf_compile(g, "root", &bv->v, &p, &err), RAD_E_UNSUPPORTED);
+    CHECK(err.find("more than 1 MiB") != std::string::npos);
+    CHECK(err.find("--grammar-mask-mib, currently 1 MiB") != std::string::npos);
+
+    gbnf_limits_configure(&bv->v, 256ull << 20);
+    CHECK_EQ(gbnf_cache_stats(&bv->v).max_bytes, 1024ull << 20);
+    err.clear();
+    REQUIRE_EQ(gbnf_compile(g, "root", &bv->v, &p, &err), RAD_OK);
+    CHECK(gbnf_program_info(*p).bytes > (1ull << 20));
+
+    /* The work bound rises with the size, never falls below its default, and names the option. */
+    CHECK_EQ(gbnf::PlanLimits::for_bytes(1ull << 20).work, gbnf::kMaxCompileWork);
+    CHECK_EQ(gbnf::PlanLimits::for_bytes(128ull << 20).work, 2 * gbnf::kMaxCompileWork);
+    gbnf::OpWork w;
+    w.compile = true;
+    w.plan_bytes = 96ull << 20;
+    std::string what;
+    try { w.add(w.limit + 1); } catch (const gbnf::GbnfLimit& e) { what = e.what(); }
+    CHECK(what.find("--grammar-mask-mib, currently 96 MiB") != std::string::npos);
+}
+
 /* A repetition longer than any token is a star to the plan. `x{0,n}` is n rules and `x{n}` n
  * copies, each a plan key; past the longest token they all answer alike and share one key. So the
  * plan size is bounded by the longest token whatever n is, and masks deep into the repetition stay

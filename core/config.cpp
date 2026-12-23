@@ -1551,6 +1551,13 @@ const std::vector<ConfigOpt>& config_opts() {
                     return parse_template_kwargs(v, &c->chat_template_kwargs, ctx && ctx->dry_run);
                 },
                 [](const Config& c) { return joined(c.chat_template_kwargs, "="); }),
+        opt_int("--grammar-mask-mib", "N",
+                "the most host memory one grammar's precomputed token masks may take (default 64).\n"
+                "                                    A grammar or JSON schema that needs more is refused with a 400\n"
+                "                                    naming this option; long bounded strings on a large vocabulary\n"
+                "                                    are what need it. The work one compile may do rises with it, and\n"
+                "                                    the cache keeps four grammars of this size",
+                &Config::grammar_mask_mib, 1, (int64_t)1 << 16),
         opt_custom("--keep-token", "TOKEN",
                 "a control token chat replies keep as text instead of dropping (as\n"
                 "                                    skip_special_tokens=False would, for this token only); repeatable",

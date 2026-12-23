@@ -168,6 +168,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `voice-dir` | none | A speech model's voice library: `<name>.wav` clips and a `prompt_text` file of `<name>\|<transcript>` lines (audio.cpp's layout); see "Voice library" below |
 | `aligner` | none | A speech model's aligner: the fleet model (one serving `/v1/audio/align`) that times its words when a request sets `timestamp_granularities`; see "Word times" below |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
+| `grammar-mask-mib` | `64` | The most host memory one grammar's precomputed token masks may take. A grammar or JSON schema that needs more is refused with a 400 naming this option and its value; several long bounded strings (`maxLength`, `{0,1000}`) on a 262k-piece vocabulary can need over 100. The work one compile may do rises in proportion, and the compiled-grammar cache holds at least four of this size |
 | `keep-token` | none | Control tokens chat replies keep as text instead of dropping, e.g. `["<td>", "</td>", "<tr>", "</tr>"]` for Unlimited-OCR's tables (its reference code decodes with `skip_special_tokens=False`) |
 | `documents` | `false` | Read PDF and text files sent in a chat message (see "Files" below); needs `rad-pdf`, built with `-DRAD_PDFIUM_DIR` |
 | `document-layers` | `both` | What a PDF page becomes: `both` (its picture and its text), `image` or `text`; a model without vision always gets the text |

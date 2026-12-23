@@ -4232,6 +4232,7 @@ int Engine::build_vocab_view() {
     auto view = std::make_unique<TokenView>();
     RAD_TRY(view->init(vocab_));
     vocab_view_ = std::move(view);
+    gbnf_limits_configure(vocab_view_.get(), (size_t)cfg_.grammar_mask_mib << 20);
 
     /* Build the grammar engine's vocabulary index now rather than on the first grammar request
      * (nearly every tool-calling request has one), so admission pays only for its own grammar. */
