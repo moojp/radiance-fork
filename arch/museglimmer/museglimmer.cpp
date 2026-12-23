@@ -15,7 +15,8 @@
  * declared; any trunk linear may stay plain bf16 beside them (a measured mix). IQ8R uses a
  * 256-column scale group; computed-trellis IQR (including IQ4R-V4) uses 128. Both reuse LinearQ's
  * encoding-aware IQR views and GEMMs. The two centered pre-norms produce rotated int8 pairs, the
- * gated product produces the down-projection pair, and o_proj quantises its gated attention input.
+ * gated product produces the down-projection pair, and a rotated o_proj takes its gated
+ * attention input from gate_had_quant_i8g where that op resolves, else quantises it itself.
  * q, gate, k and v share one pair. Every rotated trunk linear must use the same family at the same
  * group, and every other one must be plain bf16 (it rides gemm_nt over the bf16 row the producer
  * writes beside the codes); any other mix fails at declaration with the offending name.
@@ -156,6 +157,9 @@ struct Layer {
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
+    /* gate_had_quant_i8g over sigmoid(gate)*attn into m.a_attn's int8 pair, for a rotated
+     * o_proj only; 0 where the op does not resolve, and the BF16 gate below runs instead. */
+    rad_op op_gate_hq = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
@@ -437,8 +441,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_gu   = decl_b(b, nm.f("gate_up"),  g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn  = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
     /* Rotated int8 pairs, one scale per row and `rot_group` columns. The two centered pre-norms
-     * can fuse normalization and quantisation; the gated product can fuse its quantiser. The
-     * attention gate/multiply stays BF16, so o_proj quantises that product separately. */
+     * can fuse normalization and quantisation; the gated product can fuse its quantiser. A rotated
+     * o_proj fuses sigmoid(gate)*attn and its quantiser into gate_had_quant_i8g (flat over
+     * [T, q_dim] at `rot_group`, which for IQ8R's 256 splits each group into two 128-wide
+     * rotations as had_quant_act_i8g does); where it does not resolve, the BF16 gate/multiply
+     * runs and o_proj quantises that product itself. `a_attn.q8_fed` stays false: the fed pair is
+     * a per-layer copy handed only to a rotated o_proj whose gate_had_quant_i8g resolved. */
     if (m.rotated_i8) {
         m.a_h.x = m.b_h;
         RAD_ARCH_TRY(m.a_h.declare_qs(b, nm, g, "h", g.n_embd, 0, true, false, m.rot_group));
@@ -761,15 +769,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
 
+        /* out = attn * sigmoid(gate), quantised for a rotated o_proj in one pass
+         * (gate_had_quant_i8g, flat [T, q_dim] at rot_group: q_dim is a whole number of groups
+         * by the trunk check above, and the contiguous buffers read as [T, q_dim] rows). Only a
+         * rotated o_proj takes it, and only where the op resolves; every other layer keeps the
+         * BF16 gate below, and a rotated o_proj without it quantises the product itself. */
+        if ((lay.rot & kRotO) && m.rotated_i8 && !std::strcmp(g.dtype, "bf16") &&
+            q_dim % m.rot_group == 0 && rad_op_declared(b, "gate_had_quant_i8g"))
+            lay.op_gate_hq = rw(b, RAD_OP_OPT(b, "gate_had_quant_i8g",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                             RAD_INT("group", m.rot_group),
+                                             RAD_STR("dtype", g.dtype), RAD_STR("act", "sigmoid")),
+                                  RAD_NOWEIGHTS),
+                                 {m.b_gate, m.b_attn},
+                                 {m.a_attn.q8, m.a_attn.s8, m.b_attn});
         /* out = attn * sigmoid(gate): fused act_mul when declared, otherwise sigmoid + mul. */
-        if (rad_op_declared(b, "act_mul")) {
+        if (!lay.op_gate_hq && rad_op_declared(b, "act_mul")) {
             lay.op_gate_mul = rw(b, RAD_OP_OPT(b, "act_mul",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
                                              RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
                                   RAD_NOWEIGHTS),
                                  {m.b_gate, m.b_attn}, {m.b_attn});
         }
-        if (!lay.op_gate_mul) {
+        if (!lay.op_gate_hq && !lay.op_gate_mul) {
             lay.op_sig = rw(b, RAD_OP(b, "sigmoid",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
                                            RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
@@ -782,11 +804,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             {m.b_attn, m.b_gate}, {m.b_attn});
         }
         const char* const src_o = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
-        /* A rotated o_proj quantises its gated product into its int8 pair. */
-        if (lay.rot & kRotO)
+        /* A rotated o_proj reads the gated product's int8 pair: fed by gate_had_quant_i8g where
+         * that op resolved for this layer, otherwise its own quantiser over the BF16 product. */
+        if (lay.rot & kRotO) {
+            ActQ a_o = m.a_attn;
+            if (lay.op_gate_hq) a_o.q8_fed = a_o.q8_rot = true;
             RAD_ARCH_TRY(rot_linear(l, lay.ro, nm.f("blk.%d.attn_output", (int)l), {src_o},
-                                    g.n_embd, q_dim, RAD_SHARD_COL, m.a_attn, m.b_h, {}));
-        else
+                                    g.n_embd, q_dim, RAD_SHARD_COL, a_o, m.b_h, {}));
+        } else
             RAD_ARCH_TRY(plain_linear(lay, 4, lay.lo, nm.f("blk.%d.attn_output", l), {src_o},
                                       g.n_embd, q_dim, RAD_SHARD_COL, l, m.b_attn, m.b_h));
 
@@ -1053,8 +1078,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     "are NoPE", (double)m.g_rope.theta);
     if (m.rotated_i8)
         rad_note(b, "%s trunk: gemm_nt_q i8a8h over 128-wide Hadamard codes, one activation scale "
-                    "per %lld K columns; the pre-norms %s, the gated product %s, o_proj quantises "
-                    "its own input; q, gate, k and v read one pair",
+                    "per %lld K columns; the pre-norms %s, the gated product %s; "
+                    "q, gate, k and v read one pair",
                  m.iq8r ? "IQ8R" : "computed-trellis IQR", (long long)m.rot_group,
                  m.a_h.q8_fed ? "write the codes (rmsnorm_had_quant_i8g)"
                               : "are plain (q and gate/up quantise)",
@@ -1160,7 +1185,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(m.b_attn, T));
-        if (l.op_gate_mul) {
+        if (l.op_gate_hq) {
+            RAD_ISSUE_N(c, l.op_gate_hq, T, brows(m.b_gate, T), brows(m.b_attn, T),
+                        brows(m.a_attn.q8, T), brows(m.a_attn.s8, T), brows(m.b_attn, T));
+        } else if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
             RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
