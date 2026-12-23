@@ -6871,7 +6871,7 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
+        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_quant_fp8", "gated_had_quant_i8g", "gate_had_quant_i8g", "gated_quant_fp8_g32",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",

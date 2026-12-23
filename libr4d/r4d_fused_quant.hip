@@ -891,6 +891,11 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
                         const float uv = bf2f(ub[j]);
                         const float ua = ucap > 0.0f ? ucap * tanhf(uv / ucap) : uv;
                         h = f2bf(ga * (1.0f / (1.0f + expf(-g))) * ua);
+                    } else if constexpr (ACT == 4) {
+                        /* tanh-GELU matching ref_common.h act_gelu_tanh (single bf16 round). */
+                        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                        const float a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+                        h = f2bf(a * bf2f(ub[j]));
                     } else {
                         const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
                         h = f2bf(a * bf2f(ub[j]));
@@ -972,6 +977,10 @@ __device__ __forceinline__ void gated_quant_fp8_g32_body(R4D_GQ_PARAMS) {
                     const float uv = bf2f(ub[j]);
                     const float ua = ucap > 0.0f ? ucap * tanhf(uv / ucap) : uv;
                     h = f2bf(ga * (1.0f / (1.0f + expf(-g))) * ua);
+                } else if constexpr (ACT == 4) {
+                    const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                    const float a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+                    h = f2bf(a * bf2f(ub[j]));
                 } else {
                     const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
                     h = f2bf(a * bf2f(ub[j]));
@@ -5001,7 +5010,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     if (!gu || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % 4) return -3;
-    if (mode != 0 && mode != 1 && mode != 3) return -5;
+    if (mode != 0 && mode != 1 && mode != 3 && mode != 4) return -5;
     if (rot && (n % (int)kGroup)) return -6;
     if (wide && (!rot || !i8 || n % (2 * (int)kGroup))) return -6;
     if (g32 && (rot || i8 || wide)) return -6;
@@ -5035,7 +5044,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
             gx  = (uint32_t)((M + rpb - 1) / rpb);
         }
     }
-    const bool ch = chain && (rot || g32) && M <= (wide ? 64 : 64 * 16);
+    const bool ch = chain && M <= (wide ? 64 : 64 * 16);
 #define R4D_GQ_K(K_)                                                                            \
     emit_rc = R4D_EMIT(stream, K_, dim3(gx), dim3(thr),                                         \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
@@ -5044,24 +5053,22 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
 #define R4D_GQ32(a, UE_)                                                                        \
     do { if (ch) R4D_GQ_K((r4dchain_gated_quant_g32<a, UE_>));                                  \
          else R4D_GQ_K((gated_quant_fp8_g32_kernel<a, UE_>)); } while (0)
-#define R4D_GQ_R(a, R, I, SUB) R4D_GQ_K((gated_quant_fp8_kernel<a, R, I, SUB>))
-/* The rotated forms (int8 codes or E4M3), plain or chained. */
-#define R4D_GQ_C(a, I, SUB)                                                                     \
-    do { if (ch) R4D_GQ_K((r4dchain_gated_quant<a, true, I, SUB>));                              \
-         else R4D_GQ_R(a, true, I, SUB); } while (0)
+#define R4D_GQ_C(a, R, I, SUB)                                                                  \
+    do { if (ch) R4D_GQ_K((r4dchain_gated_quant<a, R, I, SUB>));                                \
+         else R4D_GQ_K((gated_quant_fp8_kernel<a, R, I, SUB>)); } while (0)
 #define R4D_GQ(a)                                                                               \
     do { if (g32) { if (ue8m0) R4D_GQ32(a, true); else R4D_GQ32(a, false); }                    \
-         else if (wide) R4D_GQ_C(a, true, 2u);                                                  \
-         else if (rot && i8) R4D_GQ_C(a, true, 1u);                                             \
-         else if (rot) R4D_GQ_C(a, false, 1u);                                                  \
-         else if (i8) R4D_GQ_R(a, false, true, 1u);                                             \
-         else R4D_GQ_R(a, false, false, 1u); } while (0)
+         else if (wide) R4D_GQ_C(a, true, true, 2u);                                            \
+         else if (rot && i8) R4D_GQ_C(a, true, true, 1u);                                       \
+         else if (rot) R4D_GQ_C(a, true, false, 1u);                                            \
+         else if (i8) R4D_GQ_C(a, false, true, 1u);                                             \
+         else R4D_GQ_C(a, false, false, 1u); } while (0)
     if (mode == 0)      R4D_GQ(0);
     else if (mode == 1) R4D_GQ(1);
-    else                R4D_GQ(3);
+    else if (mode == 3) R4D_GQ(3);
+    else                R4D_GQ(4);
 #undef R4D_GQ
 #undef R4D_GQ_C
-#undef R4D_GQ_R
 #undef R4D_GQ32
 #undef R4D_GQ_K
     if (emit_rc != RAD_OK) return -4;
@@ -6051,7 +6058,7 @@ extern "C" int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
 }
 
 /* The gate's activation: `act` by name overrides `mode` (libr4d's integer: 0 silu, 1 sigmoid,
- * 2 none, 3 situ) when both are given. Returns -1 for an unknown name. */
+ * 2 none, 3 situ, 4 gelu_tanh) when both are given. Returns -1 for an unknown name. */
 static int act_mode(const RadArgs* a, int dflt) {
     const char* act = r4d_gets(a, "act");
     if (!act) return (int)r4d_geti_or(a, "mode", dflt);
@@ -6059,6 +6066,7 @@ static int act_mode(const RadArgs* a, int dflt) {
     if (!std::strcmp(act, "sigmoid")) return 1;
     if (!std::strcmp(act, "none")) return 2;
     if (!std::strcmp(act, "situ")) return 3;
+    if (!std::strcmp(act, "gelu_tanh")) return 4;
     return -1;
 }
 
@@ -6092,7 +6100,7 @@ static int rad_gated_quant_fp8(const RadArgs* a, RadStream stream, bool rot, boo
     const long long yp = y ? r4d_row_pitch(y) : 0;
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R4D_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 0);                 /* silu: the gated MLP */
-    if (mode != 0 && mode != 1 && !(mode == 3 && ((rot && hi8) || g32)))
+    if (mode != 0 && mode != 1 && mode != 4 && !(mode == 3 && ((rot && hi8) || g32)))
         return R4D_NO(RAD_E_UNSUPPORTED);
     const double gcap = r4d_getf(a, "gate_cap", 0.0), ucap = r4d_getf(a, "up_cap", 0.0);
     if (!(gcap >= 0.0) || !(ucap >= 0.0) || !std::isfinite(gcap) || !std::isfinite(ucap))

@@ -538,12 +538,12 @@ AVX_KERNEL(gated_quant_fp8) {
     const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = rad_arg_in(a, 3);
     const int64_t n = p_int(a, "n", 0);
-    static const char* kActs[] = { "silu", "sigmoid", "situ" };
-    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    static const char* kActs[] = { "silu", "sigmoid", "situ", "gelu_tanh" };
+    const int act = p_enum(a, "act", kActs, 4, (int)p_int(a, "mode", 0));
     const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
     const bool ue8m0 = q->dtype != RAD_I8 && p_int(a, "ue8m0", 0) != 0;
     if (n <= 0) return RAD_E_SHAPE;
-    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (act < 0 || act > 3) return RAD_E_INVAL;
     if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
@@ -560,8 +560,15 @@ AVX_KERNEL(gated_quant_fp8) {
         float* tmp  = scratch_f32_c((size_t)n);
         const float* gv = in_row(gu, rowoff(gu, r, 2 * n), 2 * n, gbuf);
         const float* uv = gv + n;
-        if (act != 2) {
+        if (act < 2) {
             gate_bf16(gv, uv, out, n, act, tmp);
+        } else if (act == 3) {
+            const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+            for (int64_t i = 0; i < n; ++i) {
+                const float gt = gv[i];
+                out[i] = 0.5f * gt * (1.0f + std::tanh(k0 * (gt + k1 * gt * gt * gt))) * uv[i];
+            }
+            narrow_bf16(out, n, tmp);
         } else {
             for (int64_t i = 0; i < n; ++i) {
                 const float gt = gv[i];

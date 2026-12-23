@@ -205,7 +205,7 @@ struct Layer {
     rad_op op_bidi = 0, op_ahead = 0;
     /* dense arm */
     rad_weight w_fnorm = 0, w_gu = 0, w_dn = 0, w_fpost1 = 0;
-    rad_op op_fnorm = 0, op_gu = 0, op_act = 0, op_dn = 0;
+    rad_op op_fnorm = 0, op_gu = 0, op_act = 0, op_act_q = 0, op_dn = 0;
     /* routed arm. Each projection's experts are plain bf16 or quantised (block fp8, rotated
      * int8 or the rotated computed trellis), as the container holds (expert_format). A bf16
      * projection's handles are its experts in order, one table; a quantised one's are the even
@@ -223,7 +223,7 @@ struct Layer {
     int fgu = EXP_BF16, fdn = EXP_BF16;
     uint32_t gu_cdt = 0, dn_cdt = 0;
     rad_op op_rnorm = 0, op_router = 0, op_topk = 0, op_escale = 0, op_emul = 0, op_enorm = 0;
-    rad_op op_scatter = 0, op_egu = 0, op_eact = 0, op_eq = 0, op_edn = 0, op_gather = 0;
+    rad_op op_scatter = 0, op_egu = 0, op_eact = 0, op_eq = 0, op_eact_q = 0, op_edn = 0, op_gather = 0;
     /* libr4d's fused forms of the router, its top-k and the sort, where they resolve: the pair
      * (`router_topk_scatter`) up to `topk_scatter_rows`, and the router GEMM in front of it
      * (`router_gemm_topk_scatter`) up to `router_fused_rows`. A pass past their rows issues the
@@ -1220,6 +1220,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                              {E}, A, N, grp_layer((int)l));
     }
 
+    const char* cdir = ctx->calib_dir && *ctx->calib_dir ? ctx->calib_dir : calib_dir();
+
     for (int64_t l = 0; l < m.n_layer; ++l) {
         Layer& y = m.layers[(size_t)l];
         y.full = full[(size_t)l];
@@ -1476,12 +1478,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         y.op_gu    = y.f_gu ? gemm_h8(T, 2 * m.n_ff, E, y.tg_gu.g8, y.tg_gu.w_rb, y.w_gu,
                                       y.w_gus, m.b_h8, m.b_h8s, m.b_gu)
                             : gemm(T, 2 * m.n_ff, E, y.w_gu, m.b_h, m.b_gu);
-        y.op_act   = act_mul(T, m.n_ff, m.b_gu, m.b_act);
-        /* The down projection's input, the gated product: had_quant_act_i8g over the bf16 plane
-         * (libr4d's fused gated quantiser is compiled for silu and sigmoid, and this arm's is
-         * gelu_tanh, as act_mul states). */
-        if (y.f_dn)
-            y.op_act8 = had_q8(T, m.n_ff, m.trk_g8_a, m.b_act, m.b_act8, m.b_act8s);
+        /* Fuse gelu_tanh(gate) * up into gated_had_quant_i8g when not calibrating. */
+        if (y.f_dn && !cdir && m.n_ff % m.trk_g8_a == 0 &&
+            rad_op_declared(b, "gated_had_quant_i8g")) {
+            y.op_act_q = rw(b, RAD_OP_OPT(b, "gated_had_quant_i8g",
+                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", m.n_ff),
+                                           RAD_INT("group", m.trk_g8_a),
+                                           RAD_STR("dtype", "bf16"),
+                                           RAD_STR("act", "gelu_tanh")),
+                                RAD_NOWEIGHTS),
+                            {m.b_gu}, {m.b_act8, m.b_act8s});
+        }
+        if (!y.op_act_q) {
+            y.op_act = act_mul(T, m.n_ff, m.b_gu, m.b_act);
+            if (y.f_dn)
+                y.op_act8 = had_q8(T, m.n_ff, m.trk_g8_a, m.b_act, m.b_act8, m.b_act8s);
+        }
         /* The dense partial into rows [0, T) of the join. */
         y.op_dn    = y.f_dn ? gemm_h8(T, E, m.n_ff, y.tg_dn.g8, y.tg_dn.w_rb, y.w_dn, y.w_dns,
                                       m.b_act8, m.b_act8s, m.b_ff2)
@@ -1685,16 +1697,29 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                      y.w_egu.data(), (int)NL),
                               {m.b_hx, m.b_sorted, m.b_eoff}, {m.b_egu});
             }
-            /* gelu_tanh(gate) * up over the two column halves. An fp8 down then quantises the
-             * product on its own launch: libr4d's fused gated quantiser is compiled for silu. */
-            y.op_eact = act_mul(P * K, m.n_ffe, m.b_egu, m.b_eact);
+            /* Fuse gelu_tanh(gate) * up with the down-projection quantiser when not calibrating. */
+            if (y.dn_q && !cdir && (!m.exp_i8 || m.n_ffe % RAD_SCALE_GROUP == 0)) {
+                const char* gq_op = m.exp_i8 ? "gated_had_quant_i8g" : "gated_quant_fp8";
+                if (rad_op_declared(b, gq_op))
+                    y.op_eact_q = rw(b, RAD_OP_OPT(b, gq_op,
+                                         RAD_PARAMS(RAD_RANGE("M", 1, P * K),
+                                                    RAD_INT("n", m.n_ffe),
+                                                    RAD_INT("group", RAD_SCALE_GROUP),
+                                                    RAD_STR("dtype", "bf16"),
+                                                    RAD_STR("act", "gelu_tanh")),
+                                         RAD_NOWEIGHTS),
+                                     {m.b_egu}, {m.b_eq, m.b_eqs});
+            }
+            if (!y.op_eact_q)
+                y.op_eact = act_mul(P * K, m.n_ffe, m.b_egu, m.b_eact);
             if (y.dn_q) {
-                y.op_eq = rw(b, RAD_OP(b, m.exp_i8 ? "had_quant_act_i8g" : "quant_act_fp8",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, P * K), RAD_INT("n", m.n_ffe),
-                                               RAD_INT("group", RAD_SCALE_GROUP),
-                                               RAD_STR("dtype", "bf16")),
-                                    RAD_NOWEIGHTS),
-                             {m.b_eact}, {m.b_eq, m.b_eqs});
+                if (!y.op_eact_q)
+                    y.op_eq = rw(b, RAD_OP(b, m.exp_i8 ? "had_quant_act_i8g" : "quant_act_fp8",
+                                        RAD_PARAMS(RAD_RANGE("M", 1, P * K), RAD_INT("n", m.n_ffe),
+                                                   RAD_INT("group", RAD_SCALE_GROUP),
+                                                   RAD_STR("dtype", "bf16")),
+                                        RAD_NOWEIGHTS),
+                                 {m.b_eact}, {m.b_eq, m.b_eqs});
                 const std::vector<rad_weight> tab = tables(y.w_edn, y.w_edns);
                 const RadParam ps[] = { RAD_RANGE("M", 1, P), RAD_INT("N", E),
                                         RAD_INT("K", m.n_ffe), RAD_INT("n_expert", NL),
@@ -1727,7 +1752,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 rad_op_reads(b, y.op_gather, rd, 3);
                 rad_op_writes(b, y.op_gather, wr, 1);
             }
-            if (!y.op_enorm || !y.op_egu || !y.op_edn || (y.dn_q && !y.op_eq)) return RAD_E_INVAL;
+            if (!y.op_enorm || !y.op_egu || !y.op_edn || (y.dn_q && !y.op_eq && !y.op_eact_q))
+                return RAD_E_INVAL;
             if (W > 1) y.op_ar_f = allreduce(2 * T * E, m.b_ff2);
             if (has_join_f)
             {
@@ -1803,7 +1829,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * tap would see through its quantisers. On a MoE the routed arm is tapped too: the pooled
      * expert stream under blk.N.ffn_gate_up_exps and the experts' gated product under
      * blk.N.ffn_down_exps — the names libquant's calib_stem resolves an expert's weights to. */
-    const char* cdir = ctx->calib_dir && *ctx->calib_dir ? ctx->calib_dir : calib_dir();
     if (cdir) {
         m.calib_dir_name = cdir;
         m.calib_target_rows = ctx->calib_tokens > 0 ? (long long)ctx->calib_tokens : calib_target();
@@ -2095,20 +2120,30 @@ static void routed(RadCtx* c, const Model& m, const Layer& y, int64_t T, int64_t
             RAD_ISSUE_N(c, y.op_egu, n, brow_slice(m.b_hx, r0, n, E), RAD_WTAB(y.w_egu[0], NL),
                         brows(m.b_sorted, n * K), brows(m.b_eoff, NL + 1), brows(m.b_egu, n * K));
         y.tap_egu.step_rows(c, m.b_hx, r0, n, E, m.tap_live);
-        RAD_ISSUE_N(c, y.op_eact, n * K, bcol(m.b_egu, 0, m.n_ffe, n * K),
-                    bcol(m.b_egu, m.n_ffe, m.n_ffe, n * K), brows(m.b_eact, n * K));
-        y.tap_edn.step_rows(c, m.b_eact, 0, n * K, m.n_ffe, m.tap_live);
-        if (y.dn_q) {
-            RAD_ISSUE_N(c, y.op_eq, n * K, brows(m.b_eact, n * K), brows(m.b_eq, n * K),
-                        brows(m.b_eqs, n * K));
+        if (y.op_eact_q) {
+            RAD_ISSUE_N(c, y.op_eact_q, n * K, brows(m.b_egu, n * K), brows(m.b_eq, n * K),
+                        brows(m.b_eqs, n * K), RAD_NONE);
             RAD_ISSUE_N(c, y.op_edn, n, brows(m.b_eq, n * K), brows(m.b_eqs, n * K),
                         RAD_WTAB(y.w_edn[0], H), RAD_WTAB(y.w_edns[0], H),
                         brows(m.b_sorted, n * K), brows(m.b_eoff, NL + 1),
                         RAD_WTAB(y.w_edn[(size_t)H], H), RAD_WTAB(y.w_edns[(size_t)H], H),
                         brows(m.b_edn, n * K));
         } else {
-            RAD_ISSUE_N(c, y.op_edn, n, brows(m.b_eact, n * K), RAD_WTAB(y.w_edn[0], NL),
-                        brows(m.b_sorted, n * K), brows(m.b_eoff, NL + 1), brows(m.b_edn, n * K));
+            RAD_ISSUE_N(c, y.op_eact, n * K, bcol(m.b_egu, 0, m.n_ffe, n * K),
+                        bcol(m.b_egu, m.n_ffe, m.n_ffe, n * K), brows(m.b_eact, n * K));
+            y.tap_edn.step_rows(c, m.b_eact, 0, n * K, m.n_ffe, m.tap_live);
+            if (y.dn_q) {
+                RAD_ISSUE_N(c, y.op_eq, n * K, brows(m.b_eact, n * K), brows(m.b_eq, n * K),
+                            brows(m.b_eqs, n * K));
+                RAD_ISSUE_N(c, y.op_edn, n, brows(m.b_eq, n * K), brows(m.b_eqs, n * K),
+                            RAD_WTAB(y.w_edn[0], H), RAD_WTAB(y.w_edns[0], H),
+                            brows(m.b_sorted, n * K), brows(m.b_eoff, NL + 1),
+                            RAD_WTAB(y.w_edn[(size_t)H], H), RAD_WTAB(y.w_edns[(size_t)H], H),
+                            brows(m.b_edn, n * K));
+            } else {
+                RAD_ISSUE_N(c, y.op_edn, n, brows(m.b_eact, n * K), RAD_WTAB(y.w_edn[0], NL),
+                            brows(m.b_sorted, n * K), brows(m.b_eoff, NL + 1), brows(m.b_edn, n * K));
+            }
         }
         /* The routed partial into its rows of the join. */
         RAD_ISSUE_N(c, y.op_gather, n, brows(m.b_edn, n * K), brow_slice(m.b_ew, r0, n, K),
@@ -2264,11 +2299,16 @@ static void trunk(RadCtx* c, const Model& m, const RadBatch* batch) {
         else
             RAD_ISSUE(c, y.op_gu, brows(m.b_h, T), RAD_W(y.w_gu), brows(m.b_gu, T));
         y.tap_gu.step(c, m.b_h, T, m.tap_live);
-        RAD_ISSUE(c, y.op_act, bcol(m.b_gu, 0, m.n_ff, T), bcol(m.b_gu, m.n_ff, m.n_ff, T),
-                  brows(m.b_act, T));
-        if (y.op_act8)
-            RAD_ISSUE_N(c, y.op_act8, T, brows(m.b_act, T), brows(m.b_act8, T),
-                        brows(m.b_act8s, T));
+        if (y.op_act_q) {
+            RAD_ISSUE_N(c, y.op_act_q, T, brows(m.b_gu, T), brows(m.b_act8, T),
+                        brows(m.b_act8s, T), RAD_NONE);
+        } else {
+            RAD_ISSUE(c, y.op_act, bcol(m.b_gu, 0, m.n_ff, T), bcol(m.b_gu, m.n_ff, m.n_ff, T),
+                      brows(m.b_act, T));
+            if (y.op_act8)
+                RAD_ISSUE_N(c, y.op_act8, T, brows(m.b_act, T), brows(m.b_act8, T),
+                            brows(m.b_act8s, T));
+        }
         if (y.f_dn)
             RAD_ISSUE_N(c, y.op_dn, T, brows(m.b_act8, T), brows(m.b_act8s, T),
                         RAD_W(y.w_dn), RAD_W(y.w_dns), brows(m.b_ff2, T));
