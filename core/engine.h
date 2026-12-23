@@ -1323,7 +1323,20 @@ private:
      * level k serves (level 0 is the full plan); empty when the arena lends nothing. The floor is
      * the largest recent step: the loan grows past it only after no step that large has run for a
      * while, so a run of prefill chunks does not refill and recall the slab between chunks. */
+    /* The mebibyte between a level's highest buffer and the memory above it, which is lent or
+     * holds the stager's ring: what a kernel writes past the rows it was given lands there rather
+     * than in an expert's weights. */
+    static constexpr int64_t kArenaGuard = 1ll << 20;
     int  arena_step(const RadBatch* b);
+    /* A generator pass carrying more rows than the planned pass (rad_arch_gen_rows_max):
+     * the plugin's sizing declare at that many rows, packed over the real plan's fixed region
+     * in an allocation of each rank's own, bound as a level for the request. */
+    int  arena_grow(const RadBatch* b);
+    /* The bytes a step of `rows` rows past the planned pass has to spare on the card that holds
+     * the least room (the grown arena against the free memory once the planned one is let go);
+     * negative, the bytes short. 0 when no step outgrows the plan. Asked at submit, so an
+     * impossible request is refused rather than failing its first step. */
+    int64_t grown_rows_fit(int64_t rows);
     void arena_tick(uint64_t now_ns);
     int  arena_level(int64_t rows) const;
     std::vector<int64_t> arena_rows_;
@@ -1398,6 +1411,7 @@ private:
     /* The architecture's RadArchProbe, asked once in declare(): a property of the model, so every
      * RadBuildCtx carries the same answer (RadBuildCtx::kv_stream_ok). */
     RadArchProbe arch_probe_{};
+    int64_t vgen_rows_max_ = 0;   /* the video generator's gen_rows_max, into the Program */
     std::string devnote_;            /* the devices usable_devices left out, and why */
     int         p2p_measured_ = -1;  /* 1 peer to peer, 0 through host memory, -1 not asked */
     std::string p2p_blocked_;

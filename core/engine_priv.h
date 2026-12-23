@@ -69,6 +69,10 @@ struct Engine::Rank {
     /* Per Ctx level (0 is the full plan): the bytes at the top of this rank's arena that level
      * leaves to the expert slab. */
     std::vector<int64_t>    arena_lent;
+    /* The level a step past the planned pass runs at (Engine::arena_grow): its rows and Ctx
+     * level, or -1 while no step has outgrown the plan. */
+    int64_t                 grow_rows = -1;
+    int                     grow_level = -1;
     /* Where the prefill stager's ring is at the span's shared level, from the arena's base; -1
      * without that level. */
     int64_t                 arena_low_off = -1;

@@ -323,6 +323,10 @@ public:
     int import_expert(const std::string& name, int index, const SrcTensor** codes,
                       const SrcTensor** scale, const SrcTensor** level, std::string* why);
 
+    /* Read a component-only safetensors file as a source of replacement weights. The caller's
+     * container supplies the model metadata; no architecture is inferred from these tensors. */
+    int open_weights(const std::string& path);
+
 private:
     /* `owner` is the index's weight_map, if any: a tensor it places in another shard is skipped
      * here. */

@@ -149,7 +149,7 @@ int plan_buffers(Program& p, BufPlanReport* rep) {
 /* ------------------------------------------------------------------ a smaller step's plan */
 
 int plan_level(const Program& full, const Program& probe, int64_t rows, ArenaLevel* out,
-               std::string* why) {
+               std::string* why, bool grow) {
     auto refuse = [&](const std::string& w) {
         if (why) *why = w;
         return RAD_E_STATE;
@@ -179,7 +179,7 @@ int plan_level(const Program& full, const Program& probe, int64_t rows, ArenaLev
             if (f.shape[d] != q.shape[d])
                 return refuse(fmt("buffer '%s' changes extent %u (%lld to %lld) with the step size",
                                   fb.name.c_str(), d, (long long)f.shape[d], (long long)q.shape[d]));
-        if (f.rank > 0 && q.shape[0] > f.shape[0])
+        if (f.rank > 0 && q.shape[0] > f.shape[0] && !grow)
             return refuse(fmt("buffer '%s' is larger for a smaller step (%lld rows to %lld)",
                               fb.name.c_str(), (long long)f.shape[0], (long long)q.shape[0]));
         lv.decl[i] = q;
@@ -205,7 +205,8 @@ int plan_level(const Program& full, const Program& probe, int64_t rows, ArenaLev
     const int64_t tr_end = pack(transient);
     for (const Item& it : transient) lv.offset[it.idx] = full.arena_fixed_bytes + it.off;
     lv.end = full.arena_fixed_bytes + tr_end;
-    if (lv.end > full.arena_bytes)
+    /* A growing level (a request past the planned pass) is allocated its own arena. */
+    if (lv.end > full.arena_bytes && !grow)
         return refuse(fmt("packing the smaller buffers took %lld bytes, more than the full plan's "
                           "%lld", (long long)lv.end, (long long)full.arena_bytes));
     *out = std::move(lv);

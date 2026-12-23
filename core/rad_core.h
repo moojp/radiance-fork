@@ -540,6 +540,10 @@ public:
         int32_t long_overlap_chunks = 0;
         int32_t keyframes_with_refs = 0;
     } video_long;
+    /* The most rows a video generator's step may carry (rad_arch_gen_rows_max): past the
+     * planned pass (ctx.max_tok), a step runs at a level the engine grows for it. 0 when every
+     * step fits the planned pass. */
+    int64_t video_gen_rows_max = 0;
     /* The image or video generator's recommended ranges (rad_gen_recommend): min_steps 0 when
      * none were stated, the guidance pair negative when none was. */
     struct GenRecommended {

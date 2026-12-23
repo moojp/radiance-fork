@@ -532,6 +532,10 @@ public:
      * is refused instead of writing into lent memory. */
     int         add_level(int64_t rows, const std::vector<int64_t>& offset,
                           const std::vector<RadBufDecl>& decl);
+
+    int         add_grow_level(int64_t rows, const std::vector<int64_t>& offset,
+                               const std::vector<RadBufDecl>& decl, int64_t plan_bytes);
+    int         release_grow_level();
     int         set_level(int level);
     int         level() const { return level_; }
 
@@ -982,6 +986,14 @@ private:
     /* Every level's templates; `buf_tmpl_` is a copy of the active one. */
     std::vector<std::vector<RadTensor>> level_tmpl_;
     int                    level_ = 0;
+    /* A level past the full plan (add_grow_level): the arena is reallocated at its size while it
+     * is bound; the fixed region's contents cross through a pinned host buffer. */
+    int                    grow_level_ = -1;
+    int64_t                base_plan_bytes_ = 0, grow_plan_bytes_ = 0;
+    void*                  fixed_stash_ = nullptr;
+    int64_t                fixed_stash_bytes_ = 0;
+    int  stash_fixed(bool to_host);
+    void rebase_arena(int64_t delta);
     std::vector<RadTensor> w_tmpl_;
     std::vector<int32_t>   w_bits_;
     /* The generation each lane's stream was last made to wait on, a weight. Per lane: the wait

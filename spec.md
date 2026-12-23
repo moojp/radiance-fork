@@ -494,6 +494,23 @@ smaller `max_tok` values (`RadBuildCtx::shape_probe`). Each result is an arena l
 same buffers for smaller steps; while steps are that small, the arena above the level is lent to
 the expert slab.
 
+**A request-sized arena.** A generator whose largest request carries more rows than the step the
+arena was planned for states it in the optional export `rad_arch_gen_rows_max` (an additive
+export, so it moves no ABI version; a plugin without it has no request past its `gen_rows`). The
+plan stays sized for `gen_rows`; when a step carries more rows (and at most that answer), the core asks the plugin
+for a sizing declare at that many rows, and the result is a *grown* level: the same buffers, the
+fixed region unchanged, the transients packed over it past the plan's end, which needs an arena
+of its own. With every rank's thread parked, the core gives the planned arena back and allocates
+one at the grown level's size; the fixed region's contents cross through host memory, every
+address into the arena is rebased to the new allocation, and the level is bound for the step. The
+arena returns to the planned size when the next request starts. The plugin's op ranges, its
+persistent per-request state and any buffer a decode pass fills must cover the largest request
+(`rad_arch_gen_rows_max` rows), since only the step's transients grow with the level. A program that holds
+anything else in its arena (the prefill stager's ring, a routing table) does not grow. A request
+whose grown arena cannot fit on the card is refused at submit, with the shortfall, rather than
+failing its first step. There is still no allocator on the hot path: the arena is reallocated only
+between steps, for a request, never within one.
+
 ### 3.2 Run
 
 ```c

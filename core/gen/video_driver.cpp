@@ -253,6 +253,13 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
     pack_ = pack;
     enc_geom_ = enc_geom;
     max_tok_ = prog.ctx.max_tok;
+    /* A step may carry this many rows past the planned pass: the engine grows the arena for it
+     * (Engine::arena_grow). */
+    max_rows_ = prog.video_gen_rows_max > max_tok_ ? prog.video_gen_rows_max : max_tok_;
+    if (prog.video_gen_rows_max > 0 && prog.video_gen_rows_max < max_tok_)
+        RAD_WARN("video generator '%s': its plugin's largest step (%lld rows) is below the "
+                 "planned pass (%lld rows)", name_.c_str(), (long long)prog.video_gen_rows_max,
+                 (long long)max_tok_);
     encoder_bounds(prog, &max_enc_, &patch_dim_);
     if (!positions_) {
         RAD_ERR("video generator '%s': the plugin exports no rad_arch_video_positions, which a "
@@ -273,7 +280,7 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
         return RAD_E_UNSUPPORTED;
     }
     int64_t b[R_N][2];
-    const int64_t total = carve_video(decl_, max_tok_, max_enc_, patch_dim_, b, R_N);
+    const int64_t total = carve_video(decl_, max_rows_, max_enc_, patch_dim_, b, R_N);
     RAD_TRY(init_staging(b, total, ranks, "video generator"));
     frames_bytes_ = frames_bytes_of(decl_);
     audio_bytes_ = samples_of(decl_, (int32_t)(decl_.frames_per_chunk * decl_.max_chunks +
@@ -571,9 +578,9 @@ int VideoDriver::lay_out(const RadVideoGeom& g, const std::vector<int32_t>& tab,
     if (rows <= 0 || n_seg < 2 || n_mod < 3 || n_mod % 2 == 0 || n_seg > kSegCap ||
         n_mod > 2 * kSegCap)
         return no("the model cannot lay these references out");
-    if (rows > max_tok_)
+    if (rows > max_rows_)
         return no("a step with these references is " + std::to_string(rows) + " rows and a pass "
-                  "carries " + std::to_string(max_tok_) + "; ask for a shorter or smaller video, "
+                  "carries " + std::to_string(max_rows_) + "; ask for a shorter or smaller video, "
                   "or fewer references");
     out->rows = rows;
     out->seg.assign((size_t)n_seg, 0);
@@ -638,9 +645,16 @@ int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, in
     j.geom.lat_w = s.lat_w;
     j.geom.n_audio = s.n_audio;
     j.rows = j.geom.n_text + s.audio_rows + s.video_rows;
-    if (j.rows > max_tok_)
+    if (j.rows > max_rows_)
         return no("a step of this video is " + std::to_string(j.rows) + " rows and a pass "
-                  "carries " + std::to_string(max_tok_) + "; ask for a shorter or smaller video");
+                  "carries " + std::to_string(max_rows_) + "; ask for a shorter or smaller video");
+    if (j.rows > max_tok_ && rows_fit_) {
+        const int64_t room = rows_fit_(j.rows);
+        if (room < 0)
+            return no("a step of this video is " + std::to_string(j.rows) + " rows and its "
+                      "activations need " + std::to_string(-room / (1ll << 20)) + " MiB more than "
+                      "the card has free; ask for a shorter or smaller video");
+    }
     const int64_t nr = positions_(RAD_VPOS_STEP, &j.geom, nullptr, 0);
     const int64_t nd = positions_(RAD_VPOS_DECODE, &j.geom, nullptr, 0);
     if (nr != j.rows || nd <= 0 || nd > max_tok_)

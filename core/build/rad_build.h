@@ -77,7 +77,7 @@ struct ArenaLevel {
  * in `why`, unless both declares describe the same buffers with only fewer rows; otherwise they
  * cannot share the real plan's fixed region and kernels. */
 int plan_level(const Program& full, const Program& probe, int64_t rows, ArenaLevel* out,
-               std::string* why);
+               std::string* why, bool grow = false);
 
 /* Bytes a declared buffer occupies. 0 means the core cannot size it: a plugin-private dtype, legal
  * for a weight (the kernel's layout hook sizes it) but not for an activation. */

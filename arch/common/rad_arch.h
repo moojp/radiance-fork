@@ -2229,6 +2229,13 @@ inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Ge
         return NS::probe(m, out);                                                              \
     }
 
+/* Optional largest request (rad_builder.h): the most rows a generator's request may carry past
+ * its gen_rows. Without it every step fits gen_rows. */
+#define RAD_ARCH_GEN_ROWS_MAX(NS)                                                              \
+    extern "C" int64_t rad_arch_gen_rows_max(const RadModelMeta* m) {                          \
+        return NS::gen_rows_max(m);                                                             \
+    }
+
 /* Optional reply format, for a model whose reasoning and tool-call syntax the chat template
  * analysis misses or misreads. The reply parser, lazy call grammar and trigger words follow from
  * it. NS::chat_format returns static storage with struct_size = sizeof(RadChatFormat), or null to

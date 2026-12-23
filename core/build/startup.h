@@ -95,6 +95,7 @@ int rad_tools_scan_plugin_options(const std::string& radiance_home,
 /* The architecture plugin's rad_arch_probe answers, given before declare. */
 /* `gen_max_pixels`, `gen_max_refs`: the probe's inputs (RadArchProbe), the deployment's
  * --image-gen-max-pixels and --image-gen-max-refs; 0 the model's own. */
+int64_t rad_tools_gen_rows_max(const LoadedPlugins& plugins, const RadModelMeta& meta);
 int rad_tools_probe(const LoadedPlugins& plugins, const RadModelMeta& meta, RadArchProbe* out,
                     int64_t gen_max_pixels = 0, int64_t gen_max_refs = 0);
 

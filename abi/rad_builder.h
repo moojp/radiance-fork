@@ -2383,6 +2383,16 @@ typedef struct RadArchProbe {
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
 
+/* Optional export: the most rows a generator's largest request may carry, when that is more than
+ * its probe's `gen_rows` (0, or absent: every step fits `gen_rows`). The engine plans and
+ * allocates the activation arena for `gen_rows` and, when a request's step needs more, asks the
+ * plugin for a sizing declare at that many rows (RadBuildCtx::shape_probe) and reallocates the
+ * arena for the request (spec §3.1, "A request-sized arena"); a request past it is refused. The
+ * plugin's op ranges must cover this many rows, and its persistent per-request state and any
+ * buffer a decode pass fills must be declared for them. An additive export, so it does not move
+ * RAD_ABI_VERSION; a plugin built against an older header simply does not answer it. */
+int64_t rad_arch_gen_rows_max(const RadModelMeta* meta);
+
 /* How this model spells a turn, as data. Optional: without it the engine derives the format by
  * analysing the chat template.
  *

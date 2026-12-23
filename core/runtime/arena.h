@@ -23,6 +23,12 @@ public:
     ~Arena() { release(); }
     Arena(const Arena&) = delete;
     Arena& operator=(const Arena&) = delete;
+    /* A level's own allocation moves into the context that binds it (Ctx::add_grow_level). */
+    Arena(Arena&& o) noexcept { *this = std::move(o); }
+    Arena& operator=(Arena&& o) noexcept {
+        if (this != &o) { release(); move_from(o); }
+        return *this;
+    }
 
     /* `kind` is a RAD_MEM_* class: RAD_MEM_DEVICE for the device arena, RAD_MEM_HOST for the
      * second arena a program with RAD_DOMAIN_HOST buffers gets. `regions` scratch regions sit at the
@@ -46,9 +52,19 @@ public:
     }
     int     scratch_regions() const { return scratch_regions_; }
     int64_t bytes()         const { return bytes_; }
+    int64_t plan_bytes()    const { return scratch_off_; }   /* the buffers' extent, 0 padded */
     bool    live()          const { return base_ != nullptr; }
 
 private:
+    void move_from(Arena& o) noexcept {
+        base_ = o.base_; kind_ = o.kind_; bytes_ = o.bytes_; scratch_off_ = o.scratch_off_;
+        scratch_bytes_ = o.scratch_bytes_; scratch_pitch_ = o.scratch_pitch_;
+        scratch_bytes1_ = o.scratch_bytes1_; scratch_pitch1_ = o.scratch_pitch1_;
+        scratch_regions_ = o.scratch_regions_;
+        o.base_ = nullptr; o.bytes_ = 0; o.scratch_off_ = 0; o.scratch_bytes_ = 0;
+        o.scratch_pitch_ = 0; o.scratch_bytes1_ = 0; o.scratch_pitch1_ = 0;
+        o.scratch_regions_ = 1;
+    }
     char*   base_ = nullptr;
     int     kind_ = RAD_MEM_DEVICE;
     int64_t bytes_ = 0;

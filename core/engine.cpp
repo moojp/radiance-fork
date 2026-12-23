@@ -3584,7 +3584,27 @@ void Engine::loan_tick(bool idle) {
  * that can read a slot are drained. A prefill pays this on its first chunk only, since the loan
  * does not regrow until steps have been small for a while (arena_tick). */
 int Engine::arena_step(const RadBatch* b) {
-    if (arena_rows_.size() <= 1 || !b) return RAD_OK;
+    if (!b) return RAD_OK;
+    /* A pass past the planned pass, or back to one within it after such a pass. */
+    const bool grown = b->n_tok > cfg_.max_tok && vgen_rows_max_ > 0 &&
+                       b->n_tok <= vgen_rows_max_;
+    if (grown) RAD_TRY(arena_grow(b));
+    else if (b->vgen_b && b->vgen_b->step == 0) {
+        /* A new request: the grown arena goes back to the planned size between its passes. */
+        for (auto& r : ranks_)
+            if (r->grow_level >= 0) {
+                RAD_TRY(rad_dev_set(r->device));
+                RAD_TRY(r->ctx.release_grow_level());
+                r->grow_level = -1;
+                r->grow_rows = -1;
+            }
+    }
+    if (grown) {
+        for (auto& r : ranks_) RAD_TRY(r->ctx.set_level(r->grow_level));
+        if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+        return RAD_OK;
+    }
+    if (arena_rows_.size() <= 1) return RAD_OK;
     /* An encoder pass needs the full plan: its activations are sized by the pass, and a plugin
      * declares them small under shape_probe. */
     const int64_t per_seq = std::max<int64_t>(1 + std::max(cfg_.n_spec, 0), drafter_.block);
@@ -3641,6 +3661,100 @@ void Engine::issue_planned_copy(TierPump& P) {
 }
 
 int Engine::arena_level(int64_t rows) const { return arena_level_for(arena_rows_, rows); }
+
+int64_t Engine::grown_rows_fit(int64_t rows) {
+    /* The plan of a level at `rows`: one sizing declare on rank 0's geometry (every rank's plan
+     * is the same shape; the tightest card decides), as arena_grow computes it. */
+    Rank& r = *ranks_[0];
+    if (r.grow_rows == rows && r.grow_level >= 0) return 0;
+    RAD_TRY(rad_dev_set(r.device));
+    RadBuildCtx bc = build_ctx(r.index, rows);
+    bc.shape_probe = 1;
+    Program probe;
+    const int st = rad_tools_declare(plugins_, meta_, bc, &probe, {}, &r.program, sources(), true,
+                                      nullptr, &expert_profile_);
+    ArenaLevel lv;
+    std::string why;
+    int64_t plan = -1;
+    if (st >= 0 && plan_level(r.program, probe, rows, &lv, &why, true) >= 0)
+        plan = align_up(lv.end + kArenaGuard, RAD_ALIGN_UNIT);
+    if (plan < 0) return -1;
+    const int64_t want = align_up(plan + r.program.scratch_bytes, RAD_ALIGN_UNIT);
+    RadDeviceProps dp{};
+    rad_dev_props(r.device, &dp);
+    int64_t room = dp.vram_free + r.ctx.arena_bytes() - want;
+    for (size_t i = 1; i < ranks_.size(); ++i) {
+        rad_dev_props(ranks_[i]->device, &dp);
+        room = std::min(room, dp.vram_free + ranks_[i]->ctx.arena_bytes() - want);
+    }
+    return room;
+}
+
+int Engine::arena_grow(const RadBatch* b) {
+    const int64_t rows = b->n_tok;
+    for (auto& r : ranks_)
+        if (r->grow_rows != rows) {
+            if (r->grow_level >= 0) {
+                RAD_TRY(r->ctx.release_grow_level());
+                r->grow_level = -1;
+                r->grow_rows = -1;
+            }
+            RAD_TRY(rad_dev_set(r->device));
+            RadBuildCtx bc = build_ctx(r->index, rows);
+            bc.shape_probe = 1;
+            Program probe;
+            LoraDeclare ld;
+            ld.cfg = &cfg_.lora;
+            ld.targets = lora_targets_;
+            const int ri = r->index;
+            const int st = rad_tools_declare(plugins_, meta_, bc, &probe,
+                                             [this, ri](RadBuilder* bb, int64_t lw) {
+                                                 return declare_sampler(ri, bb, lw, true);
+                                             },
+                                             &r->program, sources(), true,
+                                             cfg_.lora.enabled() ? &ld : nullptr, &expert_profile_);
+            ArenaLevel lv;
+            std::string why;
+            if (st < 0) why = fmt("the sizing declare failed: %s", rad_strerror(st));
+            else if (plan_level(r->program, probe, rows, &lv, &why, true) < 0) why = "plan_level: " + why;
+            if (!why.empty()) {
+                RAD_ERR("rank %d: a %lld-row step has no arena level: %s", r->index, (long long)rows,
+                        why.c_str());
+                return RAD_E_NOMEM;
+            }
+            /* The level's buffers and the guard past them (a kernel's padding rows); the kernel
+             * scratch is appended by the arena. */
+            const int64_t plan = align_up(lv.end + kArenaGuard, RAD_ALIGN_UNIT);
+            if (r->program.arena_stage_bytes > 0) {
+                RAD_ERR("rank %d: a %lld-row step needs a larger arena, which cannot be "
+                        "reallocated under the staging ring", r->index, (long long)rows);
+                return RAD_E_NOMEM;
+            }
+            /* The grown arena replaces the planned one, so what the card needs beyond the
+             * planned arena is the difference; it is asked for only once the planned arena is
+             * let go, so the free memory is checked against the whole of it. */
+            RadDeviceProps dp{};
+            const int64_t want = align_up(plan + r->program.scratch_bytes, RAD_ALIGN_UNIT);
+            rad_dev_props(r->device, &dp);
+            const int64_t planned = r->ctx.arena_bytes();
+            if (rad_dev_set(r->device) == 0 && dp.vram_free + planned < want) {
+                RAD_ERR("rank %d: a %lld-row step needs a %s arena and the card has %s free with "
+                        "the planned %s arena let go; ask for a shorter or smaller video",
+                        r->index, (long long)rows, humanb(want).c_str(),
+                        humanb(dp.vram_free + planned).c_str(), humanb(planned).c_str());
+                return RAD_E_NOMEM;
+            }
+            RAD_INFO("rank %d: a %lld-row step past the %lld-row plan: growing the arena to %s for "
+                     "it", r->index, (long long)rows, (long long)cfg_.max_tok,
+                     humanb(plan).c_str());
+            const int lvl = r->ctx.add_grow_level(rows, lv.offset, lv.decl, plan);
+            if (lvl < 0) return lvl;
+            r->grow_rows = rows;
+            r->grow_level = lvl;
+        }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+    return RAD_OK;
+}
 
 /* The arena loan grows only after large steps stop. A prefill is chunks with decode steps between,
  * and lending after every chunk would refill and recall the slab each time. So the floor (the
@@ -4417,6 +4531,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         RAD_TRY(d->init(ranks_[0]->program, rad_tools_video_positions(plugins_), gio,
                         rad_tools_video_pack(plugins_), rad_tools_encode_geom(plugins_)));
         vid_gen_ = d.get();
+        if (ranks_[0]->program.video_gen_rows_max > cfg_.max_tok)
+            d->set_rows_fit([this](int64_t rows) { return grown_rows_fit(rows); });
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
     } else if (audio_gen) {

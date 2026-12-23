@@ -28,6 +28,8 @@
 #include "video.h"
 #include "driver_base.h"
 
+#include <functional>
+
 namespace rad {
 namespace gen {
 
@@ -133,6 +135,12 @@ public:
     /* The bytes init() allocates on each rank's card, for the VRAM budget. */
     static int64_t device_bytes(const Program& prog);
 
+    /* Whether a step of `rows` rows, past the planned pass, has an arena to run in: the
+     * engine's answer (Engine::grown_rows_fit), negative when the card cannot hold it. Absent:
+     * every step up to max_rows() fits. */
+    using RowsFitFn = std::function<int64_t(int64_t rows)>;
+    void set_rows_fit(RowsFitFn f) { rows_fit_ = std::move(f); }
+
     /* Queue a request, refused at once with `why` when it can never run. */
     int  submit(std::unique_ptr<VideoRequest> r, std::string* why);
     const RadVideoGenDecl& decl() const { return decl_; }
@@ -194,6 +202,8 @@ private:
     PackFn              pack_ = nullptr;
     EncodeGeomFn        enc_geom_ = nullptr;
     int64_t             max_tok_ = 0;
+    RowsFitFn           rows_fit_;
+    int64_t             max_rows_ = 0;   /* the most rows a step may carry (gen_rows_max) */
     /* The vision tower's patch width and the patches a pass carries; 0 without a tower. */
     int64_t             patch_dim_ = 0, max_enc_ = 0;
 

@@ -357,6 +357,13 @@ int rad_tools_scan_plugin_options(const std::string& home, const std::vector<std
     return first_error;
 }
 
+/* Optional export (rad_builder.h): the most rows a generator's largest request may carry past
+ * its gen_rows; 0 when the plugin does not answer it. */
+int64_t rad_tools_gen_rows_max(const LoadedPlugins& lp, const RadModelMeta& meta) {
+    const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
+    return ap && ap->arch_gen_rows_max ? ap->arch_gen_rows_max(&meta) : 0;
+}
+
 /* Optional export. Without it, or on failure, every field is zero and the caller uses its own
  * defaults. A failed probe is not an error: the plugin can still refuse in declare, where it has
  * the whole configuration and can say why. */
@@ -576,7 +583,7 @@ int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const R
 
     /* Runtime LoRA, after the plugin and before the sampler: the sites read the plugin's finished
      * graph, and the appended ops go through the same resolution as every other op. */
-    if (with_lora) {
+    if (with_lora && !(ref && ref->is_pass_driven())) {
         b.set_lora_targets(nullptr);
         s = lora_declare(b, *lora);
         if (s < 0) {
@@ -589,7 +596,10 @@ int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const R
      * a declare failure (a deployment that never sends `typical_p` needs no typical kernel), so a
      * negative return here is structural. Skipped for embedding programs and generators, which
      * sample through no token sampler (an audio generator samples its frames itself). */
-    if (also && b.program().pooled_buf == RAD_NULL_HANDLE && !b.program().is_pass_driven()) {
+    /* A sizing declare (ref) of a generator declares no generator declaration of its own, so
+     * the pass-driven test is the reference's. */
+    const bool pass_driven = ref ? ref->is_pass_driven() : b.program().is_pass_driven();
+    if (also && b.program().pooled_buf == RAD_NULL_HANDLE && !pass_driven) {
         /* This rank's vocabulary width, taken from the declared logits buffer rather than
          * re-derived from n_vocab and world_size, which would break when a plugin does not split
          * the vocabulary (arch/common/rad_arch.h does not). A wrong width does not crash; it

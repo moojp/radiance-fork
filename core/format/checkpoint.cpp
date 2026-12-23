@@ -1002,6 +1002,34 @@ int Checkpoint::add_gguf_tensors(const GgufFile& g) {
  * the first named, a missing part, a part whose split keys disagree with the first's, a tensor in
  * two parts and a total other than split.tensors.count are refused. A file whose split.count is
  * absent or below 2 is read alone, as before. */
+int Checkpoint::open_weights(const std::string& path) {
+    if (path.size() < 13 || path.compare(path.size() - 12, 12, ".safetensors") != 0)
+        return RAD_E_UNSUPPORTED;
+    kind_ = SafeT;
+    path_ = path;
+    const size_t slash = path.find_last_of('/');
+    dir_ = slash == std::string::npos ? "." : path.substr(0, slash);
+    RAD_TRY(add_shard(path));
+    /* Component-only files use either ComfyUI's model.diffusion_model. prefix or diffusers'
+     * bare component names. Register the latter as aliases of the former, without copying data. */
+    const std::string prefix = "model.diffusion_model.";
+    std::vector<std::pair<SrcTensor, std::string>> aliases;
+    for (const SrcTensor& t : tensors_) {
+        if (!t.name.starts_with(prefix)) continue;
+        for (const std::string& alias_prefix : { std::string(), std::string("transformer.") }) {
+            SrcTensor alias = t;
+            alias.name = alias_prefix + t.name.substr(prefix.size());
+            if (!index_.count(alias.name)) aliases.emplace_back(std::move(alias), t.name);
+        }
+    }
+    for (auto& [alias, original] : aliases) {
+        index_shard_.emplace(alias.name, index_shard_[original]);
+        index_.emplace(alias.name, tensors_.size());
+        tensors_.push_back(std::move(alias));
+    }
+    return RAD_OK;
+}
+
 int Checkpoint::open_gguf_parts(const std::string& path) {
     int64_t count = 0, no = -1, total = -1;
     if (!gguf_.get_i64("split.count", &count) || count <= 1) return RAD_OK;

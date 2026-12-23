@@ -373,6 +373,7 @@ int         rad_arch_multi_instance(void);  /* optional: 1 if plugin supports co
 int         rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);
 void        rad_arch_step(struct RadCtx* c, const struct RadBatch* batch);
 int         rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);          /* optional */
+int64_t     rad_arch_gen_rows_max(const RadModelMeta* meta);                        /* optional: the most rows a generator's request may carry past gen_rows (§3.1) */
 const RadChatFormat* rad_arch_chat_format(const RadModelMeta* meta);             /* optional */
 ```
 
@@ -467,6 +468,24 @@ as `qwen35_fp8`'s `w8a8_fwht128` claims do), and imports keep their plugin.
   Absent, every whitespace-separated piece is a word. The plugin owns this because only it knows
   what its alignment vocabulary's word rule is; the cut, the CTC alignment and the boundary
   refinement are the core's (`core/mm/align.cpp`).
+
+- **A sizing declare** (`RadBuildCtx::shape_probe`, `RadArchProbe::shape_probe_ok`): the core
+  declares the plugin again at another `max_tok`, per arena level, and uses only the buffers it
+  declared. The plugin must declare the same graph -- the same ops in the same order with the
+  same fixed parameters, and the same buffers with only their rows changed -- since the real
+  declare's kernels and bands run it; a differing op is refused at the sizing declare by name.
+  Size every buffer that follows the step's rows from `ctx->max_tok`, never from a constant, and
+  leave fixed parameters (a row stride, a capacity) at values that hold at every size: a lane's
+  persistent state sized for the largest step, with its stride fixed, is the pattern to follow.
+  Touch no state a step reads: a sizing declare may run on another thread while a step runs, so
+  declare into a model of the sizing declare's own. Under `shape_probe` the plugin declares no
+  generator declaration of its own (the core takes the real declare's). A generator whose largest
+  request carries more rows than its probe's `gen_rows` exports
+  `rad_arch_gen_rows_max` (`RAD_ARCH_GEN_ROWS_MAX(NS)`) with that count and declares its op
+  ranges, persistent state and decode buffers for it, while its step's transients follow the
+  sizing declare's rows (spec §3.1, "A request-sized arena"). The export is optional and
+  additive: without it every request fits `gen_rows`, and a plugin built against an older header
+  is unchanged.
 
 ---
 

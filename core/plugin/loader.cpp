@@ -335,6 +335,9 @@ int Registry::commit_(Staged& s, int order) {
          * Absent means every answer is zero (rad_builder.h). */
         p.arch_probe = dl_fn<int (*)(const RadModelMeta*, RadArchProbe*)>(s.handle,
                                                                          "rad_arch_probe");
+        /* Optional: absent means every generator step fits its probe's gen_rows. */
+        p.arch_gen_rows_max = dl_fn<int64_t (*)(const RadModelMeta*)>(s.handle,
+                                                                      "rad_arch_gen_rows_max");
         /* Optional: absent means the reply format is read off the chat template. */
         p.arch_chat_format = dl_fn<const RadChatFormat* (*)(const RadModelMeta*)>(
             s.handle, "rad_arch_chat_format");

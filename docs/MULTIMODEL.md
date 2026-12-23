@@ -136,6 +136,36 @@ A `<stem>.metadata.json` beside an adapter's `<stem>.safetensors`, the file Comf
         recommended_guidance: [1, 1]
   ```
 
+#### A video generator on two cards
+
+A large video generator holds most of a card (LTX-2.5 at W4: about 27 GiB with its arena), so two
+copies of it, one a card, serve two videos at once rather than one video faster: the copies are
+a pool, and `balance: true` with `pool-spill: 1` sends the second request to the idle card.
+
+```yaml
+models:
+  ltx-gpu0: {model: /models/ltx-2.5.rad, cards: [0], park: {ram: never}}
+  ltx-gpu1: {model: /models/ltx-2.5.rad, cards: [1], park: {ram: never}}
+  ltx:      {pool: [ltx-gpu0, ltx-gpu1], balance: true, pool-spill: 1}
+```
+
+A request naming `ltx` runs on whichever copy has fewer requests in flight, at the speed one card
+gives (a pool is parallelism, not tensor parallelism: the plugin still declares its own `tp`).
+Each copy grows its own arena for a large request (spec §3.1), and one whose request does not fit
+its card is refused with the shortfall. A member loads only where its card has room: with another
+process holding the card, it stays cold and the pool serves from the other, as the log says
+(`stays cold: the models that may leave did not free enough on card(s) N`).
+
+**Adapters and memory.** A runtime adapter is not merged into the weights: its matrices live in
+slots on the card from the moment the model loads, sized for the worst case the configuration
+allows -- `max-loras` adapters of rank `max-lora-rank` -- whatever a request uses. On a 22B video
+transformer two slots of rank 64 hold about 3.3 GiB, two of rank 32 about 1.7 GiB, which on a
+32 GB card can be the difference between a copy loading beside its arena and not. Size the slots
+to the adapters actually served (`max-lora-rank` at the largest rank among them). An adapter that
+is always on is merged at conversion instead (`rad-convert --lora`, docs/TOOLS.md) and costs
+nothing at run time, as a container of its own. `--lora-dir` is read when a model loads;
+`/admin/reload` does not resize a loaded model's slots.
+
 ### Pool Routing
 
 A request naming a virtual id reaches a member by these rules, in order:

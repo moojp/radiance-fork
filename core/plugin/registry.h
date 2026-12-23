@@ -107,6 +107,9 @@ struct Plugin {
     /* Optional (rad_builder.h); null means every question answers zero. Asked before declare, so
      * model facts that are inputs to declaration are still read by the plugin, not the core. */
     int  (*arch_probe)(const RadModelMeta*, RadArchProbe*) = nullptr;
+    /* Optional (rad_builder.h): the most rows a generator's request may carry past its
+     * gen_rows; null means every step fits gen_rows. */
+    int64_t (*arch_gen_rows_max)(const RadModelMeta*) = nullptr;
     /* Optional (rad_builder.h); null means the reply format is derived from the chat template. */
     const RadChatFormat* (*arch_chat_format)(const RadModelMeta*) = nullptr;
     /* Optional (rad_builder.h); null means the model serves no speech route. */

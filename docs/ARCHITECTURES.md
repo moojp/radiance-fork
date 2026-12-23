@@ -105,7 +105,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/seedvr2` | `/v1/images/edits`, `/v1/videos` | SeedVR2 3B one-step restoration of pictures and clips (BF16 / block FP8) |
 | `arch/minimaxh3` | `/v1/videos`, `/v1/images/*` | MiniMax-H3 & FastH3 (int8/W4A8 DiT, stereo audio, optional 2x latent upscaler, ComfyUI node in `integrations/`); MiniMax-H3-Image (int8, text-to-image and up to 16-ref edits, distilled 6-step schedule, 2048x2048 default) |
 | `arch/kandinsky6sr` | `/v1/images/edits`, `/v1/videos` | Kandinsky 6.0 Video SR 2.0 distilled (BF16 restoration: two baked PiFlow steps, NABLA attention, clips & stills) |
-| `arch/ltx2` | `/v1/videos` | LTX-2.5 base & distilled (IQ8R, video + stereo audio, LoRA support) |
+| `arch/ltx2` | `/v1/videos` | LTX-2.5 base & distilled (IQ8R or W4 DiT, video + stereo audio, first-frame I2V, LoRA support; a request-sized arena serves requests past the planned pass, §3.1) |
 | `arch/wan` | `/v1/videos` | Wan 2.2 TI2V-5B (text-to-video & first-frame I2V, 24 fps MP4, UniPC BH2) |
 | `arch/flashvsr` | `/v1/videos`, `/v1/images/edits` | FlashVSR+ turbo (BF16, streaming one-step video super-resolution) |
 | `arch/breeze` | `/v1/audio/speech`, WS | Breeze-TTS-2 (BF16, 24 kHz mono, streaming + live `/v1/audio/speech/stream`) |
@@ -310,6 +310,38 @@ Convert the diffusers pipeline directory with `rad-convert <Z-Image-Turbo> --rec
 
 ### Kandinsky 6.0 Video SR (`kandinsky6sr`)
 Convert with `rad-convert <Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers> --recipe data/recipes/kandinsky-6-vsr-bf16.recipe -o kandinsky-6-vsr-2.0-bf16.rad`; the optional latent upscaler is not converted. Serve with `tp: 1`. Pictures are restored in `restoration.tile_side` (512) tiles; a clip's scaled frames must have sides that are multiples of 128 (NABLA's 8x8 latent tiles) and at most that side, and run in windows of up to `restoration.clip_frames` (9) frames. Set either at conversion with `--set`. The K-VAE's temporal `k x 1 x 1` filters run as one GEMM a tap, so they round once a tap where the reference rounds once. NABLA's `vsa_select` and `attn_vsa` rows are in libr4d only, so on other cards startup refuses the model and names those ops.
+### LTX-2.5 (`ltx2`)
+
+Two containers suit a 32 GB card, both converted with `rad-convert`: the distilled DiT at W4
+(`data/recipes/ltx-2.5-distilled-w4a8.recipe`, about 12.9 GiB of static weights beside an IQ8R
+text encoder and connectors) or the whole model at IQ8R (`ltx-2.5-iq8r.recipe`, about 21 GiB,
+which fits only with a smaller plan). Convert the DiT once from the official BF16 transformer and
+`--replace-weights` it into a base container (docs/TOOLS.md); a DiT quantized from an already
+quantized checkpoint loses detail twice.
+
+The distilled release runs the schedule it was trained on: eight evaluations, guidance 1, and
+`num_inference_steps` is refused. A request takes the two-stage recipe by default (stage 1 at
+half the size, the latent upsampler x2, then `upscale_refine_steps` full-size evaluations).
+
+Memory follows the request. The arena is planned for the default canvas's step (33,999 rows); a
+step past it grows the arena for that request (§3.1), so a 1280x1280, 10 s video (50,875 rows)
+runs on one 32 GB card, while a 13 s one at that size needs an 18.9 GiB arena and is refused at
+submit with the shortfall. The VAE decodes a frame larger than the default canvas in tiles, so
+decode memory does not grow with the canvas.
+
+Quality is a matter of pixels per subject. The fast path has no detailing stage (the reference
+pipeline's DFR, with its IC-LoRA and reference conditioning, is not run), so a face or an animal
+small in the frame loses detail as the clip runs: at 512x320 a running child's face smears, at
+768x480 it is legible, at 1024x640 and above it is defined. Generate people and animals at 1024
+pixels or more on the long side, and scale the result down if a smaller deliverable is wanted.
+The detailing IC-LoRA on its own, as a runtime adapter on every step, changes nothing: it was
+trained to run with a reference latent in the DFR stage.
+
+Time per step is quadratic in the step's rows (self-attention is most of it): about 0.35 s at
+512x320, 15 s at 1024x1024, 31 s at 1280x1280 (10 s clips, one R9700). Two cards serve two
+requests at once as a pool (docs/MULTIMODEL.md), each at the same speed; the plugin runs on one
+rank (`--tp 1`).
+
 ### Wan 2.2 TI2V-5B (`wan`)
 Convert with `rad-convert <Wan2.2-TI2V-5B-Diffusers> --recipe data/recipes/wan-2.2-ti2v-5b-bf16.recipe -o wan-2.2-ti2v-5b-bf16.rad`. Serve with `tp: 1` and `max-num-batched-tokens: 32768`. Emits 24 fps MP4 (`4 * chunks - 3` frames, up to 31 chunks, max 1280x704, sides divisible by 32); pass `input_reference` for first-frame I2V.
 

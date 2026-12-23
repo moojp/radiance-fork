@@ -418,6 +418,51 @@ TEST(a_smaller_step_packs_its_transients_lower_and_keeps_the_fixed_region) {
     CHECK_EQ(plan_level(full, grew, 256, &lv, &why), RAD_E_STATE);
 }
 
+/* A step past the planned pass (a video generator's request-sized arena): the sizing declare's
+ * transients are larger than the real plan's, packed over the same fixed region past the plan's
+ * end, and refused without the grow flag. */
+TEST(a_larger_step_packs_its_transients_over_the_fixed_region_past_the_plan) {
+    auto mk = [](int64_t rows) {
+        Program p;
+        p.buffers.emplace_back();
+        p.ops.resize(6);
+        auto rowbuf = [&](const char* n, int64_t w, int32_t lo, int32_t hi) {
+            BufferInfo b = make_buf(n, rows * w, RAD_BUF_TRANSIENT, lo, hi);
+            b.decl.rank = 2;
+            b.decl.shape[0] = rows;
+            b.decl.shape[1] = w;
+            return b;
+        };
+        p.buffers.push_back(rowbuf("x", 256, 1, 2));
+        p.buffers.push_back(rowbuf("y", 512, 2, 4));
+        p.buffers.push_back(rowbuf("z", 256, 3, 5));
+        p.buffers.push_back(make_buf("state", 4096, RAD_BUF_PERSIST, -1, -1));
+        return p;
+    };
+    Program full = mk(2048);
+    CHECK_OK(plan_buffers(full));
+    Program probe = mk(8192);
+    ArenaLevel lv;
+    std::string why;
+    /* Without the flag a sizing declare may only shrink. */
+    CHECK_EQ(plan_level(full, probe, 8192, &lv, &why), RAD_E_STATE);
+    CHECK_OK(plan_level(full, probe, 8192, &lv, &why, true));
+    CHECK_EQ(lv.rows, 8192);
+    CHECK_EQ(lv.offset[4], full.buffers[4].arena_offset);      /* the fixed region stays */
+    CHECK_EQ(lv.decl[4].shape[0], full.buffers[4].decl.shape[0]);
+    for (int i = 1; i <= 3; ++i) {
+        CHECK(lv.offset[(size_t)i] >= full.arena_fixed_bytes);
+        CHECK(lv.offset[(size_t)i] + buffer_bytes(lv.decl[(size_t)i]) <= lv.end);
+        CHECK_EQ(lv.decl[(size_t)i].shape[0], 8192);
+    }
+    CHECK(lv.end > full.arena_bytes);                          /* it needs an arena of its own */
+    CHECK(lv.offset[2] + buffer_bytes(lv.decl[2]) <= lv.offset[3] ||
+          lv.offset[3] + buffer_bytes(lv.decl[3]) <= lv.offset[2]);
+    /* The real plan's own size is still a level, packed within it. */
+    CHECK_OK(plan_level(full, full, 2048, &lv, &why));
+    CHECK(lv.end <= full.arena_bytes);
+}
+
 TEST(unknown_liveness_is_conservative) {
     Program p;
     p.buffers.emplace_back();

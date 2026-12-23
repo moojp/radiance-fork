@@ -2311,6 +2311,70 @@ TEST(arena_levels_move_transient_buffers_and_bound_their_operands) {
     CHECK_EQ(f.ctx.add_level(16, std::vector<int64_t>(2, 0), decl), RAD_E_INVAL);
 }
 
+/* A step past the planned pass runs at a level whose transients outgrow the plan: the arena is
+ * reallocated at that size, the fixed region's contents cross over, and the step's operands are
+ * bounded by the grown level; released, the planned size is back with the fixed region intact. */
+TEST(a_grown_level_moves_the_whole_arena_and_keeps_the_fixed_region) {
+    Fixture f;
+    f.P.arena_bytes = 8192;
+    f.P.arena_fixed_bytes = 1024;
+    rad_buf keep = f.add_buffer("keep", RAD_F32, 16, 16, 0);
+    f.P.buffers[keep].decl.kind = RAD_BUF_PERSIST;
+    rad_buf x = f.add_buffer("x", RAD_BF16, 64, 4, 1024);
+    rad_buf y = f.add_buffer("y", RAD_BF16, 64, 8, 2048);
+    rad_op op = loose_op(f);
+    CHECK_OK(f.start());
+
+    /* A pattern in the persistent buffer, read back after the move. */
+    std::vector<float> pattern(256);
+    for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = (float)i - 1000.0f;
+    CHECK_OK(rad_memcpy_async(f.ctx.buf_ptr(keep), pattern.data(), pattern.size() * 4,
+                             f.ctx.stream()));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+
+    /* The grown level: 256 rows, past the plan's end. */
+    std::vector<int64_t> off = { 0, 0, 4096, 4096 + 256 * 4 * 2 };
+    std::vector<RadBufDecl> decl(4);
+    for (size_t i = 1; i < 4; ++i) decl[i] = f.P.buffers[i].decl;
+    decl[2].shape[0] = 256;
+    decl[3].shape[0] = 256;
+    const int64_t plan = 4096 + 256 * 4 * 2 + 256 * 8 * 2 + 1024;   /* the level and a guard */
+    const int lv = f.ctx.add_grow_level(256, off, decl, plan);
+    REQUIRE_EQ(lv, 1);
+    CHECK(f.ctx.arena_bytes() >= plan);
+    char* const base = (char*)f.ctx.arena_base();
+    CHECK_OK(f.ctx.set_level(1));
+    CHECK((char*)f.ctx.buf_ptr(x) == base + off[2]);
+    CHECK((char*)f.ctx.buf_ptr(y) == base + off[3]);
+    CHECK((char*)f.ctx.buf_ptr(keep) == base);                  /* the fixed region: same offset */
+
+    /* The pattern crossed the reallocation. */
+    std::vector<float> back(256);
+    CHECK_OK(rad_memcpy_async(back.data(), f.ctx.buf_ptr(keep), back.size() * 4, f.ctx.stream()));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    CHECK(back == pattern);
+
+    /* Operands are bounded by the grown level... */
+    CHECK_OK(issue_once(f, 0, op, { RAD_B_N(x, 0, 256) }));
+    CHECK(g_rec.size() == 1 && g_rec[0].t[0].shape[0] == 256 && g_rec[0].t[0].data == base + off[2]);
+    refused(f, issue_once(f, 1, op, { RAD_B_N(x, 0, 257) }), RAD_E_SHAPE, "reaches past buffer 'x'");
+    /* ...and a second grow, while one is bound, is refused before anything moves. */
+    CHECK_EQ(f.ctx.add_grow_level(256, off, decl, plan), RAD_E_INVAL);
+
+    /* Released: the planned size is back, the pattern is still there, level 0 serves. */
+    CHECK_OK(f.ctx.release_grow_level());
+    /* The planned allocation again (a host backend pads it to a page, so the exact byte count
+     * is not the invariant; the base offsets below are). */
+    CHECK_EQ(f.ctx.level(), 0);
+    CHECK((char*)f.ctx.buf_ptr(keep) == (char*)f.ctx.arena_base());
+    CHECK((char*)f.ctx.buf_ptr(x) == (char*)f.ctx.arena_base() + 1024);
+    CHECK_OK(rad_memcpy_async(back.data(), f.ctx.buf_ptr(keep), back.size() * 4, f.ctx.stream()));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    CHECK(back == pattern);
+    CHECK_OK(issue_once(f, 2, op, { RAD_B_N(x, 0, 64) }));
+    refused(f, issue_once(f, 3, op, { RAD_B_N(x, 0, 65) }), RAD_E_SHAPE, "reaches past buffer 'x'");
+}
+
 /* The engine runs a step at the smallest level that holds it, and at the full plan (level 0) when
  * none does; a level too small writes a step's activations into lent memory. */
 TEST(a_step_runs_at_the_smallest_arena_level_that_holds_it) {

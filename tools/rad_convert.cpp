@@ -67,6 +67,10 @@ int rad_replace_draft(const std::string& base_path, const std::string& draft_dir
                       const std::string& recipe_file, const std::string& out,
                       const std::string& home, const std::vector<std::string>& hierarchy,
                       bool plan_only);
+int rad_replace_weights(const std::string& base_path, const std::string& input,
+                         const std::string& config_dir, const std::string& recipe_file,
+                         const std::string& out, const std::string& home,
+                         const std::vector<std::string>& hierarchy, bool plan_only);
 int clef_metadata(const std::string& in, const std::string& config_dir, const Checkpoint& ck,
                   MetaOwn& meta);
 int readout_metadata(const std::string& in, const std::string& config_dir, Checkpoint& ck,
@@ -289,6 +293,11 @@ void usage() {
         "                       draft_head and all trunk weights) from a safetensors drafter\n"
         "                       directory into a new output container.\n"
         "                       Supports --recipe (at most one), --home, --kernels and --plan-only.\n"
+        "      --replace-weights BASE.rad\n"
+        "                       replace declared weights present in the input checkpoint; copy every\n"
+        "                       other weight, metadata entry, profile and vocabulary from BASE.\n"
+        "                       Supports --recipe (at most one), --config, --home, --kernels and\n"
+        "                       --plan-only.\n"
         "      --reuse-only     with --reuse, refuse any weight not found with matching encoding,\n"
         "                       quantiser, options, shape and expert slot; no fresh conversion\n"
         "      --changed FILE   with --reuse: checkpoint tensors (one name a line) "
@@ -414,7 +423,7 @@ int main(int argc, char** argv) {
     bool     verbose = false, plan_only = false, list_quant = false;
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
-    std::string reuse_path, changed_path, vision_base, replace_draft_base, sources_path, dump_spec, dump_out;
+    std::string reuse_path, changed_path, vision_base, replace_draft_base, replace_weights_base, sources_path, dump_spec, dump_out;
     std::vector<std::string> reuse_more;   /* --reuse given again: more containers to copy from */
     std::vector<std::string> defer;        /* --defer: globs of the weights this run leaves out */
     std::vector<std::string> replace;      /* --replace: globs --in-place may rewrite */
@@ -485,6 +494,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
             replace_draft_base = path;
+        }
+        else if (a == "--replace-weights") {
+            const char* path = next("--replace-weights");
+            if (!*path || !replace_weights_base.empty()) {
+                RAD_ERR("--replace-weights takes one nonempty base container path");
+                return 2;
+            }
+            replace_weights_base = path;
         }
         else if (a == "--plan-only") plan_only = true;
         else if (a == "--resume")    resume_mode = 1;
@@ -568,6 +585,25 @@ int main(int argc, char** argv) {
         const int rc = rad_add_vision(vision_base, in, config_dir, out, home, hierarchy,
                                              plan_only);
         if (rc < 0) RAD_ERR("--add-vision: %s", rad_strerror(rc));
+        return rc < 0 ? 1 : 0;
+    }
+    if (!replace_weights_base.empty()) {
+        if (in.empty() || out.empty() || recipe_files.size() > 1 || in_place || list_quant ||
+            !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
+            !set_kv.empty() || !expert_stats.empty() || !arch_override.empty() ||
+            !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() || !add_files.empty() ||
+            !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() ||
+            lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() || !defer.empty() ||
+            !replace.empty() || max_ctx != 0 || max_seqs != 256 ||
+            max_spec_given || kv_dtype != RAD_DT_INVALID || report_n != 20) {
+            RAD_ERR("--replace-weights needs an input, a new -o path, at most one --recipe, "
+                    "and only its supported options (see --help)");
+            return 2;
+        }
+        const std::string rfile = recipe_files.empty() ? std::string() : recipe_files[0];
+        const int rc = rad_replace_weights(replace_weights_base, in, config_dir, rfile, out, home,
+                                             hierarchy, plan_only);
+        if (rc < 0) RAD_ERR("--replace-weights: %s", rad_strerror(rc));
         return rc < 0 ? 1 : 0;
     }
     if (!replace_draft_base.empty()) {

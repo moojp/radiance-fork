@@ -1581,6 +1581,10 @@ int Engine::declare() {
             if (cfg_.n_spec < 0) cfg_.n_spec = 0;
             cfg_.prefix_cache = false;
         } else if (pb.gen_rows > 0 && pb.gen_video) {
+            /* Its largest request may carry more rows than the planned pass; the arena grows
+             * for such a step (Engine::arena_grow). */
+            const int64_t grm = rad_tools_gen_rows_max(plugins_, meta_);
+            if (grm > 0 && grm >= pb.gen_rows) vgen_rows_max_ = grm;
             if (!cfg_.given.count("--max-num-batched-tokens")) {
                 cfg_.max_tok = pb.gen_rows;
                 decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok),
@@ -2097,6 +2101,7 @@ int Engine::declare() {
     }
 
     for (auto& t : th) t.join();
+    for (auto& r : ranks_) r->program.video_gen_rows_max = vgen_rows_max_;
 
     /* Transient OOM during kernel init (e.g. a collective scratch allocation beside another model
      * loading on the same cards) must surface as RAD_E_NOMEM before miss_report turns the refused
@@ -2282,10 +2287,6 @@ int Engine::declare() {
     return RAD_OK;
 }
 
-/* The mebibyte between a level's highest buffer and the memory above it, which is lent or holds
- * the stager's ring: what a kernel writes past the rows it was given lands there rather than in
- * an expert's weights. */
-static constexpr int64_t kArenaGuard = 1ll << 20;
 
 /* The activation arena's smaller levels, sized by the plugin itself.
  *

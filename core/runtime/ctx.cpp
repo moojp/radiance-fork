@@ -86,6 +86,9 @@ void Ctx::shutdown() {
     kvstage_shutdown(this);
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
+    if (fixed_stash_) rad_dev_free(fixed_stash_, RAD_MEM_HOST_PINNED);
+    fixed_stash_ = nullptr;
+    fixed_stash_bytes_ = 0;
 
     for (PassTape& t : tapes_) tape_drop(t);
     tapes_.clear();
@@ -302,6 +305,140 @@ int Ctx::add_level(int64_t rows, const std::vector<int64_t>& offset,
     level_tmpl_.push_back(std::move(t));
     return (int)level_tmpl_.size() - 1;
 }
+
+/* The fixed region's contents to a pinned host buffer, and back. The rank's thread is parked. */
+int Ctx::stash_fixed(bool to_host) {
+    Program& P = *program_;
+    const int64_t fixed = P.arena_fixed_bytes;
+    if (fixed <= 0) return RAD_OK;
+    if (to_host) {
+        if (!fixed_stash_ || fixed_stash_bytes_ < fixed) {
+            if (fixed_stash_) rad_dev_free(fixed_stash_, RAD_MEM_HOST_PINNED);
+            fixed_stash_ = rad_dev_alloc(fixed, RAD_MEM_HOST_PINNED);
+            fixed_stash_bytes_ = fixed_stash_ ? fixed : 0;
+            if (!fixed_stash_) return RAD_E_NOMEM;
+        }
+        if (rad_memcpy_async(fixed_stash_, arena_.base(), fixed, stream_) < 0) return RAD_E_DEVICE;
+    } else {
+        if (!fixed_stash_) return RAD_E_STATE;
+        if (rad_memcpy_async(arena_.base(), fixed_stash_, fixed, stream_) < 0) return RAD_E_DEVICE;
+    }
+    return rad_stream_sync(stream_);
+}
+
+/* Every address into the arena, moved by `delta`: the templates of every level, and the buffers'
+ * own pointers. These are the only two the core keeps: rad_buf_ptr and the operand templates
+ * read level_tmpl_ / buf_tmpl_, and BufferInfo::ptr is the same address at level 0. Everything
+ * else that may hold an arena address has the arena's top or its own allocation, and
+ * add_grow_level refuses those programs: the prefill stager's ring (arena_stage_bytes), the
+ * routing table (route_dev_arena_), the expert slab's loaned stretches (mover; a dense program
+ * has none), and the fleet's parked discard ranges (a parked model has no bound arena). */
+void Ctx::rebase_arena(int64_t delta) {
+
+    auto move = [&](RadTensor& t) { if (t.data) t.data = (char*)t.data + delta; };
+    for (auto& lv : level_tmpl_) for (auto& t : lv) move(t);
+    for (auto& t : buf_tmpl_) move(t);
+    for (size_t i = 1; i < program_->buffers.size(); ++i) {
+        BufferInfo& bi = program_->buffers[i];
+        if (bi.decl.domain == RAD_DOMAIN_DEVICE && bi.ptr) bi.ptr = (char*)bi.ptr + delta;
+    }
+}
+
+/* A level for a step past the planned pass (Engine::arena_grow): the arena is reallocated at the
+ * level's size in place of the planned one (its transients are dead while the level is bound),
+ * the fixed region's contents carried over through host memory, and the level's templates bound
+ * at the new base. On failure the planned arena is back as it was. */
+int Ctx::add_grow_level(int64_t rows, const std::vector<int64_t>& offset,
+                        const std::vector<RadBufDecl>& decl, int64_t plan_bytes) {
+    Program& P = *program_;
+    if (level_tmpl_.empty() || offset.size() != P.buffers.size() || decl.size() != P.buffers.size() ||
+        !arena_.live() || plan_bytes <= 0 || grow_level_ >= 0)
+        return RAD_E_INVAL;
+    if (P.arena_stage_bytes > 0 || route_dev_arena_) {
+        RAD_ERR("a %lld-row step needs a larger arena, which this program cannot reallocate while "
+                "it holds a staging ring or a routing table in it", (long long)rows);
+        return RAD_E_STATE;
+    }
+    const int64_t fixed = P.arena_fixed_bytes;
+    RAD_TRY(stash_fixed(true));
+    const char* const old_base = arena_.base();
+    const int64_t old_plan = arena_.plan_bytes();
+    /* The planned arena's memory is given back before the larger one is asked for: its
+     * transients are dead while the level is bound, and the card may hold nothing else. */
+    arena_.release();
+    int st = arena_.init(plan_bytes, P.scratch_bytes, RAD_MEM_DEVICE,
+                        std::max(P.scratch_regions, 1), P.scratch_bytes_lane1);
+    if (st < 0) {
+        /* Back as it was, at a new address. */
+        st = arena_.init(old_plan, P.scratch_bytes, RAD_MEM_DEVICE,
+                         std::max(P.scratch_regions, 1), P.scratch_bytes_lane1);
+        if (st < 0) return st;
+        rebase_arena((int64_t)((char*)arena_.base() - old_base));
+        RAD_TRY(stash_fixed(false));
+        return RAD_E_NOMEM;
+    }
+    /* The new allocation: every address moves by the difference of the bases. */
+    rebase_arena((int64_t)((char*)arena_.base() - old_base));
+    st = stash_fixed(false);
+    if (st < 0) return st;
+    std::vector<RadTensor> t = level_tmpl_[0];
+    for (size_t i = 1; i < P.buffers.size(); ++i) {
+        const BufferInfo& bi = P.buffers[i];
+        if (offset[i] < 0 || bi.decl.domain == RAD_DOMAIN_HOST) continue;
+        if (bi.decl.kind != RAD_BUF_TRANSIENT) {
+            if (offset[i] != bi.arena_offset) return RAD_E_STATE;
+            continue;
+        }
+        const int64_t bytes = rad_dtype_bytes(decl[i].dtype, [&] {
+            int64_t n = 1;
+            for (uint32_t d = 0; d < decl[i].rank; ++d) n *= decl[i].shape[d];
+            return n;
+        }());
+        if (offset[i] < fixed || offset[i] + bytes > arena_.bytes()) return RAD_E_STATE;
+        RadTensor& r = t[i];
+        for (uint32_t d = 0; d < decl[i].rank && d < RAD_MAX_RANK; ++d)
+            r.shape[d] = decl[i].shape[d];
+        rad_tensor_pack(&r);
+        r.data = arena_.base() + offset[i];
+    }
+    base_plan_bytes_ = old_plan;
+    grow_plan_bytes_ = plan_bytes;
+    grow_level_ = (int)level_tmpl_.size();
+    level_tmpl_.push_back(std::move(t));
+    return grow_level_;
+}
+
+/* Back to a level of the planned size: the arena is reallocated at the planned plan, the fixed
+ * region carried back, the grown level dropped. */
+int Ctx::release_grow_level() {
+    if (grow_level_ < 0) return RAD_OK;
+    Program& P = *program_;
+    RAD_TRY(stash_fixed(true));
+    const char* const old_base = arena_.base();
+    arena_.release();
+    int st = arena_.init(base_plan_bytes_, P.scratch_bytes, RAD_MEM_DEVICE,
+                        std::max(P.scratch_regions, 1), P.scratch_bytes_lane1);
+    if (st < 0) {
+        /* Keep a grown arena's size: it serves every planned step too, at level 0's offsets. */
+        st = arena_.init(grow_plan_bytes_, P.scratch_bytes, RAD_MEM_DEVICE,
+                         std::max(P.scratch_regions, 1), P.scratch_bytes_lane1);
+        if (st < 0) return st;
+    }
+    rebase_arena((int64_t)((char*)arena_.base() - old_base));
+    st = stash_fixed(false);
+    if (st < 0) return st;
+    level_tmpl_.resize((size_t)grow_level_);
+    grow_level_ = -1;
+    if (level_ >= (int)level_tmpl_.size()) level_ = 0;
+    buf_tmpl_ = level_tmpl_[(size_t)level_];
+    refresh_buf_numel();
+    /* The host copy of the fixed region is not needed until the next growth. */
+    if (fixed_stash_) rad_dev_free(fixed_stash_, RAD_MEM_HOST_PINNED);
+    fixed_stash_ = nullptr;
+    fixed_stash_bytes_ = 0;
+    return RAD_OK;
+}
+
 
 int Ctx::set_level(int level) {
     if (level < 0 || level >= (int)level_tmpl_.size()) return RAD_E_INVAL;
