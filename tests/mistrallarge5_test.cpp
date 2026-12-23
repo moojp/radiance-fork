@@ -1656,4 +1656,49 @@ TEST(mistrallarge5_per_layer_pruned_expert_widths) {
     }
 }
 
+/* TP4 mixed-group trunk with latent=1536 (group-128 fc2 on a group-256 trunk, matching Flash):
+ * 1536 / 4 = 384 is divisible by 128 so fc2 must be column-sharded, fusing shared + routed AR
+ * into ar_wres_write (zero standalone op_shared_ar) while keeping dual_lane off at TP4. */
+TEST(mistrallarge5_tp4_shards_group128_fc2) {
+    Chonk f;
+    f.kv.set("moe.expert_hidden_dim", "1024");
+    f.kv.set("moe.expert_latent_dim", "1536");
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, 256);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    RadEncoding i8_128 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8_128.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.encs = {
+            { "ffn_gate_up_exps", mx }, { "ffn_down_exps", mx },
+            { "attn_idx_wkw", rad_enc_plain(RAD_BF16) }, { "mtp.", rad_enc_plain(RAD_BF16) },
+            { "gdp_out", i8_128 }, { "ffn_latent_out", i8_128 },
+            { "gdp_in", iq8r }, { "attn_qkv", iq8r }, { "attn_output", iq8r },
+            { "attn_idx_wq_b", iq8r }, { "ffn_up", iq8r }, { "ffn_down", iq8r },
+            { "ffn_latent_in", iq8r }, { "ffn_up_shexp", iq8r }, { "ffn_down_shexp", iq8r },
+            { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) },
+            { "", rad_enc_plain(RAD_BF16) },
+        };
+        RadBuildCtx ctx = build_ctx(rank, 4);
+        ctx.max_spec = 0;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[rank];
+        int n_moe_checked = 0;
+        for (const auto& lay : m.layers) {
+            if (lay.bl.ffn != 'E') continue;
+            CHECK_EQ(lay.moe.fc2.a_full_k, (int64_t)1536);
+            CHECK_EQ(lay.moe.fc2.a_col_off, (int64_t)rank * 384);
+            CHECK_EQ(lay.moe.op_shared_ar, (rad_op)0);
+            CHECK(lay.moe.needs_reduce());
+            CHECK_EQ(lay.moe.op_ar_ln, (rad_op)0);
+            CHECK_EQ(lay.ffn_junc.op_arw, (rad_op)0);
+            ++n_moe_checked;
+        }
+        CHECK_EQ(n_moe_checked, 2);
+        CHECK(!m.dual_lane);
+    }
+}
+
 RAD_TEST_MAIN()
