@@ -21112,6 +21112,20 @@ TEST(cohereasrv2_declares_a_cross_attending_encoder_and_issues_every_buffer_it_d
     for (const auto& m : un)
         fprintf(stderr, "    declares '%s' and issues no write of it\n", m.c_str());
     CHECK(un.empty());
+    /* And step() hands every weight the declaration names to some op. An optional operand passed as
+     * RAD_NONE is not refused: the subsampler's five convolutions were issued without the biases
+     * they declare, and the transcripts were near enough right to pass for bf16's rounding. */
+    std::vector<char> used(b.weights.size() + 1, 0);
+    for (const RadCtx* c : passes)
+        for (const RecIssue& is : c->issues)
+            for (const RadOperand& od : is.opd)
+                if (od.kind == RAD_OPK_WEIGHT && od.handle < used.size()) used[od.handle] = 1;
+    for (size_t i = 1; i <= b.weights.size(); ++i) {
+        if (!used[i])
+            fprintf(stderr, "    declares weight '%s' and issues no read of it\n",
+                    b.weights[i - 1].name.c_str());
+        CHECK(used[i]);
+    }
 }
 
 namespace {

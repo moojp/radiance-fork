@@ -2236,6 +2236,17 @@ TEST(the_cohere_transcribe_front_end_is_the_references) {
      * number of rows. */
     for (int64_t i = (int64_t)kCohereFeKept * 128; i < (int64_t)it->pixels.size(); ++i)
         CHECK_EQ(it->pixels[(size_t)i], 0);
+    /* The rows are the ones the reference's attention mask keeps, ceil(real / 8): at a whole number
+     * of rows its subsampler returns one more, which it masks out everywhere. */
+    const struct { int samples; int32_t real, rows; } kRows[] = {
+        { 160320, 1002, 126 }, { 160000, 1000, 125 }, { 410880, 2568, 321 }, { 100, 0, 1 },
+    };
+    for (const auto& w : kRows) {
+        REQUIRE_EQ(p.audio_from(tone(w.samples), &it, &why), RAD_OK);
+        CHECK_EQ(it->valid, w.real);
+        CHECK_EQ(it->rows_h, w.rows);
+        CHECK_EQ(it->n_patch, (int64_t)w.rows * 8);
+    }
     /* Longer than the extractor's clip is refused, not cut. */
     CHECK_EQ(p.audio_from(std::vector<float>(35u * 16000u + 1u, 0.0f), &it, &why), RAD_E_INVAL);
 }

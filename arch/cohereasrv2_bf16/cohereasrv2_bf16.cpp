@@ -62,16 +62,10 @@
  * A clip is staged as a whole number of rows, so its last row can cover frames the clip does not
  * have. The reference masks them out of the convolutions -- `2^k t < valid` is the mask plane the
  * core stages (RadBatch::enc_coord plane 1) read at `valid_stride` 2^k -- and the subsampler does
- * the same. What it does NOT mask is the conformer's own convolution module: its `conv_mask` is the
- * subsampled attention mask, whose length the encoder sets to the row count, so no row of a staged
- * clip is ever masked there and a frame past the clip's real count contributes a real state.
- *
- * One further leak, measured and immaterial: `conv2d` masks each convolution's INPUT rows while the
- * reference zeroes each Conv2d's OUTPUT rows past the stage length. Every stage's leak is erased by
- * the next stage's input mask, so only the last pointwise conv `c6` differs -- there the row at
- * `real / 8` reaches the 4096 -> 1280 linear as `silu(bias)` instead of 0. On a clip whose real
- * frame count is a whole number of rows, that row's correlation with the reference is 0.851 in
- * `hidden_states[0]` and 0.992 by layer 1, and the encoder's output is unchanged at 1.0000.
+ * the same. The rows staged are the ones its attention mask keeps, `ceil(real / 8)`: when `real` is
+ * a multiple of 8 its subsampler returns one row more, which it masks out of the self-attention, the
+ * convolution module and the decoder's cross-attention, so that row is never staged here
+ * (Processor::audio_cohereasr).
  *
  * The conformer's two feed-forwards join the residual at half weight, its attention and its
  * convolution module at full weight, and its batch norm is folded into the affine it is at convert
@@ -753,17 +747,17 @@ struct Encoder {
         RAD_ISSUE_N(c, op_pos, Rn, brows(b_pos, Rn));
 
 
-        RAD_ISSUE_N(c, op_c0, Pn, pix, RAD_W(w_c0), cu, valid, brows(b_s0, Pn / 2), RAD_NONE);
+        RAD_ISSUE_N(c, op_c0, Pn, pix, RAD_W(w_c0), cu, valid, brows(b_s0, Pn / 2), RAD_W(b_c0));
         RAD_ISSUE_N(c, op_s0, Pn / 2, brows(b_s0, Pn / 2), brows(b_s0, Pn / 2));
         RAD_ISSUE_N(c, op_c2, Pn / 2, brows(b_s0, Pn / 2), RAD_W(w_c2), cu, valid,
-                    brows(b_s1, Pn / 4), RAD_NONE);
+                    brows(b_s1, Pn / 4), RAD_W(b_c2));
         RAD_ISSUE_N(c, op_c3, Pn / 4, brows(b_s1, Pn / 4), RAD_W(w_c3), cu, valid,
-                    brows(b_s2, Pn / 4), RAD_NONE);
+                    brows(b_s2, Pn / 4), RAD_W(b_c3));
         RAD_ISSUE_N(c, op_s2, Pn / 4, brows(b_s2, Pn / 4), brows(b_s2, Pn / 4));
         RAD_ISSUE_N(c, op_c5, Pn / 4, brows(b_s2, Pn / 4), RAD_W(w_c5), cu, valid,
-                    brows(b_s3, Pn / 8), RAD_NONE);
+                    brows(b_s3, Pn / 8), RAD_W(b_c5));
         RAD_ISSUE_N(c, op_c6, Pn / 8, brows(b_s3, Pn / 8), RAD_W(w_c6), cu, valid,
-                    brows(b_s4, Rn), RAD_NONE);
+                    brows(b_s4, Rn), RAD_W(b_c6));
         RAD_ISSUE_N(c, op_s4, Rn, brows(b_s4, Rn), brows(b_s4, Rn));
         RAD_ISSUE_N(c, op_uo, Rn, brows(b_s4, Rn), cu, valid, brows(b_uo, Rn));
         RAD_ISSUE_N(c, op_lin, Rn, brows(b_uo, Rn), RAD_W(w_out), RAD_W(b_out), RAD_NONE,

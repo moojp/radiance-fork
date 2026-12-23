@@ -4045,9 +4045,9 @@ void torch_randn(int64_t n, float* dst) {
  * The spectrum is computed in double and two real frames per complex transform, as the other
  * families do; the reference computes in float32 and the difference is far below the bf16 the
  * features are staged in. Its own frame count is one more than its mask keeps -- torch.stft's
- * frames less the last -- and the encoder's three stride-2 convolutions keep ceil(real / merge)
- * rows of it, so the clip is staged as that many whole rows with zeros past the end: exactly the
- * padding the encoder's convolutions and the boundary head's masks read. */
+ * frames less the last -- and the encoder attends to ceil(real / merge) rows of it, so the clip is
+ * staged as that many whole rows with zeros past the end: exactly the padding the encoder's
+ * convolutions and the boundary head's masks read. */
 int Processor::audio_cohereasr(const std::vector<float>& samples, std::shared_ptr<Item>* out,
                                std::string* why) const {
     const AudioConfig& c = acfg_;
@@ -4058,15 +4058,13 @@ int Processor::audio_cohereasr(const std::vector<float>& samples, std::shared_pt
     }
     const int64_t n = (int64_t)samples.size();
     const int64_t real = n / c.hop;                  /* the extractor's features_lengths */
-    /* The rows come off the SPECTROGRAM's frame count, `real + 1`, not off `real`: torch.stft with
-     * center padding keeps one frame past the mask, and that is the frame count the subsampler
-     * halves three times. Each stage is floor((x + 1) / 2), whose composition is ceil(x / 8), so
-     * the rows are ceil((real + 1) / merge). Taking ceil(real / merge) instead agrees whenever
-     * `real` is not a multiple of the merge -- a 10.02 s clip has real 1002 and both give 126 --
-     * and is ONE ROW SHORT exactly when it is: a 25.68 s clip has real 2568, the reference's
-     * encoder returns 322 rows and this returned 321, whose transcript came back empty. */
-    const int64_t spec = real + 1;
-    const int64_t rows = (spec + c.merge - 1) / c.merge;
+    /* The rows the reference's encoder keeps: `ceil(real / merge)`. torch.stft's centre padding makes
+     * one frame more than the mask, so when `real` is a multiple of the merge the subsampler returns
+     * one row more than this -- but `_get_output_attention_mask` counts rows from the mask's sum, and
+     * that row is out of the self-attention, zeroed ahead of the depthwise convolution and out of the
+     * decoder's cross-attention. Nothing kept reads it, so it is not staged. A clip under one hop
+     * still stages one row. */
+    const int64_t rows = std::max<int64_t>(1, (real + c.merge - 1) / c.merge);
     const int64_t frames = rows * c.merge;
     if (frames > c.max_frames) {
         if (why) *why = "the clip is more frames than one audio encoder pass holds";
