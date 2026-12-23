@@ -438,6 +438,10 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
     }
     if (!pad) {
         uint32_t nflush = 0;
+        /* The MAD constants are one per expert: load them once for the K loop instead of
+         * rows()'s two loads a unit (12 units on Flash gate_up, 56 on down). */
+        uint32_t mad_A, mad_Bc;
+        D::mad_ab(c, mad_A, mad_Bc);
         auto bload = [&](uint32_t j, uint32_t kb, v4i_t (&b)[8]) {
 #pragma unroll
             for (uint32_t ks = 0; ks < 8; ++ks)
@@ -455,7 +459,7 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
                 bload(0u, kb + KW, bn);
             }
             uint32_t w[16];
-            D::rows(cur, c, 1.0f, w);
+            D::rows_mad(cur, mad_A, mad_Bc, w);
             /* the unit through the wave's LDS tile: row q's four bytes of each lane, then each
              * lane's row (lane & 15), sixteen bytes a k step (gfx11's A fragment) */
             uint8_t* const trw = s_tr + wave * kTrBytes;

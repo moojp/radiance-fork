@@ -294,6 +294,37 @@ struct Dec {
         return r;
     }
 
+    /* The computed trellis's A and B, loaded once a tile: they are the same for every 128-K unit
+     * of the expert, so a K loop that decodes many units pays two loads a tile, not two a unit.
+     * (libr4d's mad_ab; the gfx11 decoder had no hoisted form.) */
+    __device__ static void mad_ab(const Ctx& c, uint32_t& A, uint32_t& Bc) {
+        constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+        A = ldg_dw(ab);
+        Bc = ldg_dw(ab + 1);
+    }
+    /* rows() for a computed trellis under one scale a row, at A and B from mad_ab. Same values
+     * as rows()'s MAD branch (state, masked hash, sudot4 byte-sum less 126), computed state by
+     * state instead of all 64 states first; the caller's sums are untouched. */
+    template <bool UNS = false>
+    __device__ static void rows_mad(const Raw& r, uint32_t A, uint32_t Bc, uint32_t (&w)[16]) {
+        static_assert(TR && MAD && F::LRB == 0, "rows_mad: computed trellis under one scale a row");
+        uint32_t cw[4][NW], mw[4][NW];
+        columns(r, cw);
+        mids(cw, mw);
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q) {
+            uint32_t v[4];
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e) {
+                const uint32_t h = (__umul24(state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
+                v[e] = (uint32_t)__builtin_amdgcn_sudot4(false, (int)h, false, 0x01010101,
+                                                         UNS ? 0 : -126, false);
+            }
+            w[15u - q] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
+        }
+    }
+
     /* The lane's four values of each of the tile's 16 rows, packed. `ratio` is row (lane & 15)'s
      * tcq_rb ratio for this block (rb_ratio). UNS (a computed trellis off the tcq_rb grid): each
      * value as its unsigned byte sum, the value plus 126, which the caller corrects in its sums. */
