@@ -1132,6 +1132,53 @@ TEST(libr4d_resolves_the_vision_attention_without_a_window) {
     for (const Band& x : b) CHECK_EQ(picked(x.dom[RAD_DOMAIN_DEVICE].row), "attn_vit_h72_bf16");
 }
 
+/* The int8-activation GEMMs past 64 rows serve N in whole 128s: one KV head of 128 a rank (Muse
+ * Glimmer's k and v at two ranks) has a row at every M, and the untuned axis stays 0, the tile
+ * width that divides N. N in whole 256s resolves as it always did. An arm wider than N is no choice
+ * of the row's; the arms 128 wide are. */
+TEST(libr4d_serves_an_odd_multiple_of_128_outputs_past_the_skinny_gemm) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    const struct { const char *dtype, *skinny, *large; int64_t narrow, wide; } kRows[] = {
+        { "w4a8", "gemm_w4a8_nt_m64", "gemm_w4a8_prefill", 10, 27 },
+        { "w8a8", "gemm_w8a8_nt_m64", "gemm_w8a8_tiled", 59, 6 },
+    };
+    for (const auto& k : kRows)
+        for (const int64_t N : { 128, 256, 384, 2048 }) {
+            Geometry g;
+            g.set_i("N", N);
+            g.set_i("K", 6656);
+            g.set_i("group", 128);
+            g.set_s("dtype", k.dtype);
+            for (const Band& b : r.build_bands("gemm_nt_q", "M", 1, 2048, g)) {
+                const Resolved& dev = b.dom[RAD_DOMAIN_DEVICE];
+                CHECK_EQ(picked(dev.row), b.hi <= 64 ? k.skinny : k.large);
+                if (b.hi <= 64 || !dev.row) continue;
+                CHECK_EQ(dev.choice, "tile=0");
+                const RadKernelInfo* ki = dev.row->info;
+                REQUIRE(ki->tune_valid != nullptr);
+                const auto valid = [&](int64_t arm) {
+                    const RadParam c = pint("tile", arm);
+                    return ki->tune_valid(g.params(), g.n_params(), &c, 1);
+                };
+                CHECK_EQ(valid(0), 1);
+                CHECK_EQ(valid(k.narrow), 1);
+                CHECK_EQ(valid(k.wide), N % 256 == 0 ? 1 : 0);
+            }
+        }
+    Geometry g;
+    g.set_i("M", 128);
+    g.set_i("N", 64);
+    g.set_i("K", 6656);
+    g.set_i("group", 128);
+    for (const char* dtype : { "w4a8", "w8a8" }) {
+        g.set_s("dtype", dtype);
+        CHECK(!r.select("gemm_nt_q", g, RAD_DOMAIN_DEVICE));
+    }
+}
+
 /* Inkling's ragged verify passes the band's q_len alongside the actual row count. A prefill-sized
  * bound sends eight sequences of eight rows to the unsplit decode kernel. */
 TEST(libr4d_keeps_ragged_relative_attention_in_short_bands) {

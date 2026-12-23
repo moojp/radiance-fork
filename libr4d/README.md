@@ -51,9 +51,9 @@ The table lists a selection; `r4d_rows.cpp` and `r4d.h` hold the full set.
 | `gemm_w4a8_asym_nt_m64` | the same with an asymmetric grid: unsigned B fragment, per-group zero from the scale dword's high half, minus the activation's per-group row sums |
 | `gemm_w4a8_tiled` | the large-M sibling: block tile 128x256 by default (a `tile` axis selects other compiled arms), BK = 64 double-buffered in LDS |
 | `gemm_w4a8_asym_tiled` | the asymmetric grid at the tiled shape |
-| `gemm_w4a8_prefill` | a second large-M W4A8 kernel for the symmetric grid, ranked above `gemm_w4a8_tiled` |
+| `gemm_w4a8_prefill` | a second large-M W4A8 kernel for the symmetric grid, ranked above `gemm_w4a8_tiled`; N a multiple of 128, on a tile 256 wide where that divides N, else 128 |
 | `gemm_w8a8_nt_m64` | int8 weight against int8 activation, skinny; the promoted (8-bit) linears of a mixed-precision artifact |
-| `gemm_w8a8_tiled` | the prefill sibling of the above |
+| `gemm_w8a8_tiled` | the prefill sibling of the above; N a multiple of 128, on a tile 256 wide where that divides N, else 128 |
 | `gemm_w8a16_nt_m64` | 8-bit weight, f16 activation, skinny |
 | `gemm_w2a8_nt` | 2-bit weight against int8 activation: the DFlash2 draft head |
 | `gemm_mxfp4a8_nt_m64` | OCP-MXFP4 weight, fp8 activation, skinny |

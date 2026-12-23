@@ -285,7 +285,7 @@ void r4d_gemm_wa8_tiled_impl(long a, long ascale, long wq, long ws, long asum, l
   constexpr int GRP  = Bits == 4 ? R4D_GEMM_W4A8_GROUP : R4D_GEMM_W8A8_GROUP;
   constexpr int BK   = Bits == 4 ? 64 : 32;
   constexpr int UNRG = GRP / BK;
-  if (N % 256) throw std::runtime_error("r4d gemm_wa8_tiled: N must be a multiple of 256");
+  if (N % 128) throw std::runtime_error("r4d gemm_wa8_tiled: N must be a multiple of 128");
   if (K % GRP) throw std::runtime_error("r4d gemm_wa8_tiled: K must be a multiple of the scale group");
   if (M < 1)   throw std::runtime_error("r4d gemm_wa8_tiled: M must be positive");
 #define R4D_TL(...) r4d_tiled_launch<Bits, __VA_ARGS__>(a, ascale, wq, ws, asum, c, M, K, N, stream)
@@ -343,7 +343,7 @@ extern "C" int r4d_rad_gemm_w4a8_tiled(const RadArgs* a, RadStream s) {
     if (g.N % 256) return R4D_NO(RAD_E_SHAPE);
     if (g.K % R4D_GEMM_W4A8_GROUP) return R4D_NO(RAD_E_SHAPE);
     R4dTileCfg tv;
-    r4d_cfg_tiled(a, &tv);
+    r4d_cfg_tiled(a, g.N, &tv);
     rc = tile_ok(&tv, g.N);
     if (rc != RAD_OK) return rc;
 
@@ -369,10 +369,9 @@ extern "C" int r4d_rad_gemm_w8a8_tiled(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     if (!g.ascale) return R4D_NO(RAD_E_INVAL);
     if (is_asym(a)) return R4D_NO(RAD_E_UNSUPPORTED);
-    if (g.N % 256) return R4D_NO(RAD_E_SHAPE);
     if (g.K % R4D_GEMM_W8A8_GROUP) return R4D_NO(RAD_E_SHAPE);
     R4dTileCfg tv;
-    r4d_cfg_tiled(a, &tv);
+    r4d_cfg_tiled(a, g.N, &tv);
     rc = tile_ok(&tv, g.N);
     if (rc != RAD_OK) return rc;
     R4D_TRY("gemm_w8a8_tiled",

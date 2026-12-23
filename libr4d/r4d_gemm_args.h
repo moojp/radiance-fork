@@ -393,8 +393,8 @@ static inline int is_asym(const RadArgs* a) {
 }
 
 /* The tiled and prefill kernels take an opaque tile variant into libr4d's tile switch. N must be a
- * multiple of the variant's BN, which the row cannot express since BN varies; the row constrains
- * N % 256 (the default BN) and this refuses a variant whose BN does not divide N. */
+ * multiple of the variant's BN, which the row cannot express since BN varies; the row constrains N
+ * to the default variant's BN and this refuses a variant whose BN does not divide N. */
 static inline int tile_ok(const R4dTileCfg* t, long long N) {
     if (!t) return R4D_NO(RAD_E_INVAL);
     if (t->bn > 0 && (N % t->bn)) return R4D_NO(RAD_E_SHAPE);

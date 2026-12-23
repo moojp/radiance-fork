@@ -10681,14 +10681,16 @@ static void w4a8_multi_user_exact(const Plugin& pl) {
     }
 }
 
+/* The large-M GEMMs against the skinny one, 64 rows at a time. `arms`: every tile arm the row offers
+ * at this N, not the untuned one alone. */
 static void wa8_tiled_matches_m64(const Plugin& pl) {
-    auto check = [&](const char* tiled, const char* ref, const char* dtype, bool w8) {
+    auto check = [&](const char* tiled, const char* ref, const char* dtype, bool w8, int64_t M,
+                     int64_t N, int64_t K, bool arms) {
         if (!sel(tiled)) return;
         const std::string lbl = std::string(tiled) + " matches " + ref;
         const RadKernelInfo* rt = require_row(pl, tiled, lbl.c_str());
         const RadKernelInfo* rr = require_row(pl, ref,   lbl.c_str());
         if (!rt || !rr) return;
-        const int64_t M = 129, N = 256, K = 512;
         const int64_t wbytes = w8 ? N * K : N * K / 2;
         const int64_t sbytes = w8 ? N * (K / 128) * 2 : N * (K / 128) * 4;
         std::vector<uint8_t> hw((size_t)wbytes), ha((size_t)(M * K));
@@ -10720,7 +10722,8 @@ static void wa8_tiled_matches_m64(const Plugin& pl) {
         }
         dput_into(d_a, ha);
         dput_into(d_as, has);
-        auto run = [&](const RadKernelInfo* r, int64_t m0, int64_t mc, void* y) {
+        auto run = [&](const RadKernelInfo* r, int64_t m0, int64_t mc, void* y,
+                       const std::vector<RadParam>& choice = {}) {
             std::vector<RadTensor> ts = {
                 T((char*)d_a + (size_t)m0 * (size_t)K, RAD_I8, { mc, K }),
                 T((char*)d_as + (size_t)m0 * 4, RAD_F32, { mc }),
@@ -10732,30 +10735,44 @@ static void wa8_tiled_matches_m64(const Plugin& pl) {
             absent(ts[5]); absent(ts[6]);
             std::vector<RadParam> ps = { PI("M", mc), PI("N", N), PI("K", K), PI("group", 128),
                                          PS("dtype", dtype) };
+            ps.insert(ps.end(), choice.begin(), choice.end());
             return launch_row(r, ts, ps);
         };
-        char nm[160];
-        std::snprintf(nm, sizeof nm, "%s M=%lld N=%lld K=%lld matches %s",
-                      tiled, (long long)M, (long long)N, (long long)K, ref);
-        const int rct = run(rt, 0, M, d_yt);
         int rcr = RAD_OK;
         for (int64_t m0 = 0; m0 < M && rcr == RAD_OK; m0 += 64)
             rcr = run(rr, m0, std::min<int64_t>(64, M - m0), d_yr);
-        if (rct != RAD_OK || rcr != RAD_OK) {
-            ok(nm, false, "rc " + std::to_string(rct) + "/" + std::to_string(rcr));
-            return;
-        }
-        const std::vector<float> yt = dget_bf16(d_yt, (size_t)(M * N));
         const std::vector<float> yr = dget_bf16(d_yr, (size_t)(M * N));
-        const double r = st_rel_l2_bf16(yt, yr);
         int64_t nz = 0;
         for (float v : yr) nz += (v != 0.0f);
-        ok(nm, r <= 1e-2 && nz > M * N / 2,
-           fmt("rel_l2 %.3g, %lld/%lld nonzero", r, (long long)nz, (long long)(M * N)));
+        std::vector<TunePoint> points(1);
+        if (arms) points = tune_points(rt, { PI("M", M), PI("N", N), PI("K", K) });
+        for (const TunePoint& p : points) {
+            char nm[160];
+            std::snprintf(nm, sizeof nm, "%s M=%lld N=%lld K=%lld %s%smatches %s", tiled,
+                          (long long)M, (long long)N, (long long)K, p.label.c_str(),
+                          p.label.empty() ? "" : " ", ref);
+            const int rct = run(rt, 0, M, d_yt, p.choice);
+            if (rct != RAD_OK || rcr != RAD_OK) {
+                ok(nm, false, "rc " + std::to_string(rct) + "/" + std::to_string(rcr));
+                continue;
+            }
+            const std::vector<float> yt = dget_bf16(d_yt, (size_t)(M * N));
+            const double r = st_rel_l2_bf16(yt, yr);
+            ok(nm, r <= 1e-2 && nz > M * N / 2,
+               fmt("rel_l2 %.3g, %lld/%lld nonzero", r, (long long)nz, (long long)(M * N)));
+        }
     };
-    check("gemm_w8a8_tiled",   "gemm_w8a8_nt_m64", "w8a8", true);
-    check("gemm_w4a8_tiled",   "gemm_w4a8_nt_m64", "w4a8", false);
-    check("gemm_w4a8_prefill", "gemm_w4a8_nt_m64", "w4a8", false);
+    check("gemm_w8a8_tiled",   "gemm_w8a8_nt_m64", "w8a8", true,  129, 256, 512, false);
+    check("gemm_w4a8_tiled",   "gemm_w4a8_nt_m64", "w4a8", false, 129, 256, 512, false);
+    check("gemm_w4a8_prefill", "gemm_w4a8_nt_m64", "w4a8", false, 129, 256, 512, false);
+    /* N an odd multiple of 128 (a rank's one KV head of 128): the arms 128 wide. The last shape is
+     * Muse Glimmer 30B's k and v at two ranks. */
+    for (const int64_t N : { 128, 384 }) {
+        check("gemm_w8a8_tiled",   "gemm_w8a8_nt_m64", "w8a8", true,  129, N, 512, true);
+        check("gemm_w4a8_prefill", "gemm_w4a8_nt_m64", "w4a8", false, 129, N, 512, true);
+    }
+    check("gemm_w8a8_tiled",   "gemm_w8a8_nt_m64", "w8a8", true,  2048, 128, 6656, false);
+    check("gemm_w4a8_prefill", "gemm_w4a8_nt_m64", "w4a8", false, 2048, 128, 6656, false);
 }
 
 /* ---- the audio generator's ops and their optional forms, against libref's arithmetic ----------
@@ -28221,8 +28238,8 @@ static void video_perf(const Plugin& pl, int iters, const char* only) {
  * tiled kernel and the int8 fragment-order rows (gemm_i8a8_*, gemm_iq8r_*); at M <= 64 also the
  * narrow rows. Operands hold constants (timing does not depend on values). */
 static void w8_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iters) {
-    if (N % 256 || K % 128 || M < 1) {
-        std::printf("--perfw8: N a multiple of 256, K of 128, M >= 1\n");
+    if (N % 128 || K % 128 || M < 1) {
+        std::printf("--perfw8: N and K multiples of 128, M >= 1\n");
         return;
     }
     const int64_t sk = K / 128;
@@ -41962,7 +41979,10 @@ static void device_phase(const Plugin& pl) {
         gemm_case(pl, "gemm_w8a8_tiled",     "w8a8",    256, 256, K, RAD_I8, 1, 0, 0, 256*K,   256*(K/128)*2);
         gemm_case(pl, "gemm_w4a8_prefill",   "w4a8",    256, 256, K, RAD_I8, 1, 0, 0, 256*K/2, 256*(K/128)*4);
         for (const int64_t m : { 1, 7, 63, 64, 65, 95, 96, 97, 127, 128, 129, 255, 256, 257 })
-            gemm_case(pl, "gemm_w4a8_prefill", "w4a8", m, 256, K, RAD_I8, 1, 0, 0, 256*K/2, 256*(K/128)*4);
+            for (const int64_t n : { 256, 128 })
+                gemm_case(pl, "gemm_w4a8_prefill", "w4a8", m, n, K, RAD_I8, 1, 0, 0, n*K/2, n*(K/128)*4);
+        for (const int64_t m : { 1, 65, 128, 129, 257 })
+            gemm_case(pl, "gemm_w8a8_tiled", "w8a8", m, 128, K, RAD_I8, 1, 0, 0, 128*K, 128*(K/128)*2);
         wa8_tiled_matches_m64(pl);
     }
 

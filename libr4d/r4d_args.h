@@ -428,8 +428,8 @@ extern "C" {
  * supplied none, so a checker with no tuned key runs what an untuned install runs. They cannot
  * fail: the loader refuses a plugin whose default is not one of the axis's values. */
 void r4d_cfg_gemm   (const RadArgs*, struct R4dGemmCfg*);
-void r4d_cfg_tiled  (const RadArgs*, struct R4dTileCfg*);
-void r4d_cfg_prefill(const RadArgs*, struct R4dTileCfg*);
+void r4d_cfg_tiled  (const RadArgs*, long long N, struct R4dTileCfg*);
+void r4d_cfg_prefill(const RadArgs*, long long N, struct R4dTileCfg*);
 void r4d_cfg_mxfp4_tiled(const RadArgs*, struct R4dMxTileCfg*);
 void r4d_cfg_wpa8i8 (const RadArgs*, struct R4dWpaCfg*);
 void r4d_cfg_mxfp4_decode(const RadArgs*, struct R4dMxDecCfg*);

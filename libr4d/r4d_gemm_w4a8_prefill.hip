@@ -343,7 +343,7 @@ extern "C" int r4d_rad_gemm_w4a8_prefill(const RadArgs* a, RadStream s) {
     if (is_asym(a)) return R4D_NO(RAD_E_UNSUPPORTED);   /* no asymmetric prefill form */
     if (g.K % R4D_GEMM_W4A8_GROUP) return R4D_NO(RAD_E_SHAPE);
     R4dTileCfg tv;
-    r4d_cfg_prefill(a, &tv);
+    r4d_cfg_prefill(a, g.N, &tv);
     const R4dTileCfg* t = &tv;
     rc = tile_ok(t, g.N);
     if (rc != RAD_OK) return rc;

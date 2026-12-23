@@ -2515,16 +2515,19 @@ static const RadConstraint cGemmMxfp4A8Tiled[] = {
     C_GE("M", 1), C_DIV("K", 64), C_DIV("N", 16), C_IN("dtype", "mxfp4a8"),
 };
 /* r4d_gemm_w8a8_tiled: the same kernel at radix 8. Its asym arm is not declared in r4d.h, so
- * `w8a8_asym` is absent from the dtype set. */
+ * `w8a8_asym` is absent from the dtype set. Entry point: N % BN, and BN is 128 or 256 by the arm:
+ * the untuned arm takes the width that divides N (r4d_cfg_tiled), so one KV head of 128 a rank is
+ * served. cGemmW4A8Tiled stays at 256, the one width its asymmetric form has. */
 static const RadConstraint cGemmW8A8Tiled[] = {
-    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 256),
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 128),
     C_EQ("group", R4D_W8_GROUP), C_IN("dtype", "w8a8"),
 };
 /* r4d_gemm_w4a8_prefill. Entry point: N % BN and K % group, BN being the variant's block width
- * (256 except for the two 1024-thread arms). N % 256 is the default's condition; the shim refuses
- * a variant whose BN does not divide N (the per-call half of spec §2.1). */
+ * (256, or 128 in arms 10 and 14). The untuned arm takes the width that divides N (r4d_cfg_prefill),
+ * so N % 128 is the default's condition; r4d_tune_valid_prefill leaves out a wider arm and the shim
+ * refuses it (the per-call half of spec §2.1). */
 static const RadConstraint cGemmW4A8Prefill[] = {
-    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 256),
+    C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 128),
     C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a8"),
 };
 /* Fused DFlash2 prepare conv + 128-wide FWHT + int8 activation quantisation (group 128 or 256)
@@ -2646,15 +2649,25 @@ static int r4d_tune_valid_gemm_bf16x12(const RadParam* p, int n_p, const RadPara
 static const int64_t kTileArms[] = { 0, 6, 10, 12, 57, 59, 114, 124, 125, 126, 128, 129, 138, 139, 146 };
 static const RadTunable tGemmTiled[] = {
   { "tile", kTileArms, NELEM(kTileArms), 0,
-    "compiled tile arm; 0 is BM 128 x BN 256, libr4d's own default" },
+    "compiled tile arm; 0 is BM 128 x BN 256, or arm 59 (BN 128) where 256 does not divide N" },
 };
 
 /* The prefill kernel's arms, likewise. */
 static const int64_t kPrefillArms[] = { 0, 2, 3, 5, 6, 8, 9, 10, 13, 14, 27, 28, 29, 30 };
 static const RadTunable tGemmPrefill[] = {
   { "tile", kPrefillArms, NELEM(kPrefillArms), 0,
-    "compiled tile arm; 0 is BM 128 x BN 256, libr4d's own default" },
+    "compiled tile arm; 0 is BM 128 x BN 256, or arm 10 (BN 128) where 256 does not divide N" },
 };
+
+/* An arm whose BN does not divide N is left out: the tuner skips it, and a pin or a cached choice
+ * falls back to arm 0. Every arm divides a multiple of 256. */
+static int tile_divides_n(const RadParam* p, int n_p, const RadParam* c, int n_c, int prefill);
+static int r4d_tune_valid_tiled(const RadParam* p, int n_p, const RadParam* c, int n_c) {
+    return tile_divides_n(p, n_p, c, n_c, 0);
+}
+static int r4d_tune_valid_prefill(const RadParam* p, int n_p, const RadParam* c, int n_c) {
+    return tile_divides_n(p, n_p, c, n_c, 1);
+}
 
 /* The int4 / int5 x int8 tiled GEMM's one axis (r4d_gemm_wpa8i8_tiled.hip): its tile arm. Arm 0 is
  * the 256x64 prefill tile as it always ran. */
@@ -5463,9 +5476,9 @@ ROW_DEV("gemm_mxfp4a8_tiled", "gemm_nt_q", "gemm",
 /* Band read off the entry point's own rejection tests. */
 ROW_DEV("gemm_w4a8_prefill", "gemm_nt_q", "gemm",
     "the 4-bit GEMM for PREFILL row counts, where the matrix pipe rather than the weight stream is the constraint: the activation is stored half-major in LDS so one ds_load_b128 fetches two k steps, and the group fold is plain v_fmac_f32 so the VOPD packer can pair it",
-    "any M; N a multiple of the variant's BN (256 at the default); K a multiple of the scale group",
+    "any M; N a multiple of the variant's BN (at the default 256, or 128 where 256 does not divide N); K a multiple of the scale group",
     "int8 A with an f32 per-row scale, signed 4-bit W with an f16 scale per 128 K, bf16 C",
-    R4D_PRIO_GEMM_PREFILL, cGemmW4A8Prefill, ROW(tGemmPrefill), nullptr, nullptr, nullptr, r4d_rad_gemm_w4a8_prefill, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4, nullptr, r4d_rad_unrelayout_w4),
+    R4D_PRIO_GEMM_PREFILL, cGemmW4A8Prefill, ROW(tGemmPrefill), r4d_tune_valid_prefill, nullptr, nullptr, r4d_rad_gemm_w4a8_prefill, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4, nullptr, r4d_rad_unrelayout_w4),
 
 /* Band read off the entry point's own rejection tests. */
 ROW_DEV("gemm_w4a8_tiled", "gemm_nt_q", "gemm",
@@ -5477,9 +5490,9 @@ ROW_DEV("gemm_w4a8_tiled", "gemm_nt_q", "gemm",
 /* Band read off the entry point's own rejection tests. */
 ROW_DEV("gemm_w8a8_tiled", "gemm_nt_q", "gemm",
     "the 8-bit GEMM tiled for large M; inherits the 4-bit kernel's unpack-at-staging path, whose LDS buffer already holds bytes",
-    "any M; N a multiple of 256; K a multiple of the scale group",
+    "any M; N a multiple of the variant's BN (at the default 256, or 128 where 256 does not divide N); K a multiple of the scale group",
     "int8 A with an f32 per-row scale, int8 W with an f16 scale per 128 K, bf16 C",
-    R4D_PRIO_GEMM_TILED, cGemmW8A8Tiled, ROW(tGemmTiled), nullptr, nullptr, nullptr, r4d_rad_gemm_w8a8_tiled, nullptr, r4d_rad_layout_w8a8, r4d_rad_relayout_w8a8),
+    R4D_PRIO_GEMM_TILED, cGemmW8A8Tiled, ROW(tGemmTiled), r4d_tune_valid_tiled, nullptr, nullptr, r4d_rad_gemm_w8a8_tiled, nullptr, r4d_rad_layout_w8a8, r4d_rad_relayout_w8a8),
 
 
 ROW_DEV_NOTUNE("scale_rows_bf16", "scale_rows", "elem",
@@ -7161,11 +7174,27 @@ static void tile_bmbn(int arm, int prefill, R4dTileCfg* out) {
     out->variant = 0; out->bm = 128; out->bn = 256;
 }
 
-extern "C" void r4d_cfg_tiled(const RadArgs* a, R4dTileCfg* out) {
-    tile_bmbn(TUNE(a, tGemmTiled, "tile"), 0, out);
+/* Arm 0 is BM 128 at the wider BN that divides N: its own 256, else the arm of the same block 128
+ * wide. */
+extern "C" void r4d_cfg_tiled(const RadArgs* a, long long N, R4dTileCfg* out) {
+    const int arm = TUNE(a, tGemmTiled, "tile");
+    tile_bmbn(arm == 0 && N % 256 ? 59 : arm, 0, out);
 }
-extern "C" void r4d_cfg_prefill(const RadArgs* a, R4dTileCfg* out) {
-    tile_bmbn(TUNE(a, tGemmPrefill, "tile"), 1, out);
+extern "C" void r4d_cfg_prefill(const RadArgs* a, long long N, R4dTileCfg* out) {
+    const int arm = TUNE(a, tGemmPrefill, "tile");
+    tile_bmbn(arm == 0 && N % 256 ? 10 : arm, 1, out);
+}
+static int tile_divides_n(const RadParam* p, int n_p, const RadParam* c, int n_c, int prefill) {
+    long long N = 0;
+    int arm = 0;
+    for (int i = 0; i < n_p; ++i)
+        if (p[i].kind == RAD_P_INT && !std::strcmp(p[i].key, "N")) N = p[i].ival;
+    for (int i = 0; i < n_c; ++i)
+        if (c[i].kind == RAD_P_INT && !std::strcmp(c[i].key, "tile")) arm = (int)c[i].ival;
+    if (arm == 0) return 1;                      /* the shape's own width */
+    R4dTileCfg t;
+    tile_bmbn(arm, prefill, &t);
+    return N % t.bn == 0;
 }
 extern "C" void r4d_cfg_mxfp4_decode(const RadArgs* a, R4dMxDecCfg* out) {
     out->ks = TUNE(a, tGemmMxfp4Decode, "ks");
