@@ -1,5 +1,6 @@
 int r3dh_gemm_fp8a8_block(void);   /* defined below (the scale block r3dh_fp8_args.h checks) */
 #include "r3dh_chain.h"
+#include "r3dh_iq8r_half_xor.h"
 #include "r3dh.h"
 #include "r3dh_launch.h"
 #include "r3dh_fp8_args.h"
@@ -81,7 +82,7 @@ typedef int v8i_ __attribute__((ext_vector_type(8)));
 
 /* The body of r3dh_gemm_i8a8_kernel; its lanes return early, so the chained form (CH r4dchain:
  * gemm_i8a8_nt_m16 and gemm_iq8r_nt_m16 at `chain`) brackets the call instead (r3dh_chain.h). */
-template <int MT, int BW, int SB>
+template <int MT, int BW, int SB, bool HalfXor = false>
 __device__ __forceinline__ void r3dh_gemm_i8a8_body(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
@@ -171,11 +172,17 @@ __device__ __forceinline__ void r3dh_gemm_i8a8_body(
         cur = nxt;
     }
     } else {
+    /* Alternate half order (M == 64, SB == 256 only, via HalfXor): swap the two 128-K halves of
+     * each aligned 256-K group for selected waves. Both operands use the flipped k0 below;
+     * gabs stays from the unflipped g, so the pair shares one int32 accumulator and one
+     * scale fold, and the fold order over 256-K groups is unchanged. */
+    static_assert(!HalfXor || (SB == 256 && MT == 4));
+    const int flip = r3dh_half_xor_flip(HalfXor, SB, MT, kbase, ngroups, ns, ks);
     v8i_ tmp[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) tmp[t] = (v8i_)0;
     for (int g = 0; g < ngroups; ++g) {
-        const int k0 = g * 128;
+        const int k0 = (g ^ flip) * 128;
         const int gabs = (kbase / 128 + g) / UG;
         /* A lane's fragments of one 64-wide chunk are two contiguous 32-byte runs (low and high
          * halves, 512 bytes apart): four 16-byte loads serve the chunk's four k steps. */
@@ -254,14 +261,14 @@ __device__ __forceinline__ void r3dh_gemm_i8a8_body(
         }
 }
 
-template <int MT, int BW = 16, int SB = 128, class CH = HaloUnchained>
+template <int MT, int BW = 16, int SB = 128, class CH = HaloUnchained, bool HalfXor = false>
 __global__ __launch_bounds__(BW * 32) void r3dh_gemm_i8a8_kernel(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
         int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK) {
     if constexpr (CH::on) r3dh_chain_wait();
-    r3dh_gemm_i8a8_body<MT, BW, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK);
+    r3dh_gemm_i8a8_body<MT, BW, SB, HalfXor>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK);
     if constexpr (CH::on) r3dh_chain_done();
 }
 
@@ -489,7 +496,7 @@ static int i8v_sk(int K, int N, int sb) {
     return best;
 }
 
-template <int MT, int SB = 128>
+template <int MT, int SB = 128, bool HalfXor = false>
 static int i8_launch(const uint8_t* A, const float* As, const uint8_t* W, const uint16_t* Ws,
                      __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
                      int SK, hipStream_t stream, bool chain = false) {
@@ -503,7 +510,7 @@ static int i8_launch(const uint8_t* A, const float* As, const uint8_t* W, const 
     const int wpb = bw / SK;
     const int nblocks = (N / 16 + wpb - 1) / wpb;
     const size_t smem = SK > 1 ? (size_t)bw * WAVE * 8 * sizeof(float) : 0;
-#define I8BWC(V, CH_) hipLaunchKernelGGL((r3dh_gemm_i8a8_kernel<MT, V, SB, CH_>), dim3(nblocks, mtiles), \
+#define I8BWC(V, CH_) hipLaunchKernelGGL((r3dh_gemm_i8a8_kernel<MT, V, SB, CH_, HalfXor>), dim3(nblocks, mtiles), \
                                    dim3(V * 32), smem, stream, A, As, W, Ws, C, M, K, N, a_ld, sa_ld, \
                                    c_ld, SK)
 #define I8BW(V) do { if (chain) I8BWC(V, r4dchain); else I8BWC(V, HaloUnchained); } while (0)
@@ -550,6 +557,9 @@ static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, 
     /* Whole scale groups a split: at SB 256 a split the 128-unit law allows may halve a group.
      * The same cap on the law's count for a split_n slice, so the slice still agrees. */
     while (sk > 1 && (K / sb) % sk) sk /= 2;
+    if (r3dh_half_xor_opt_in(M, sb))
+        return i8_launch<4, 256, true>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sk, stream,
+                                       chain);
 #define I8MT(SB_)                                                                              \
     switch (MT) {                                                                              \
       case 1: return i8_launch<1, SB_>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sk, stream,  \
