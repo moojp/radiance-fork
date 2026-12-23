@@ -906,8 +906,13 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
      * quarter of the launch's time), so the rows of blocks walk the experts that have rows
      * instead: the same tiles of the same experts, the same bits. The grid keeps 256 blocks where
      * it had them, so a short N still fills the card. T >= ne keeps a slot a block. */
+    /* With T >= ne the slots still outnumber the experts with rows when most slots are other ranks'
+     * (whole experts dealt over the ranks: DeepSeek-V4.1 on four, 96 experts and a quarter of
+     * T = 6 rows live, 14 to 26 of the 96 at 12 to 30 rows), and a slot a block took 1.45x the
+     * walking grid's time at 18 to 30 rows. The host does not know the live count, so the walk serves
+     * the whole band its list holds; a launch it cannot hold keeps a slot a block. */
     unsigned gy = (unsigned)L;
-    if (T < ne) {
+    if (T < ne || sa) {
         gy = (gx + 255u) / gx;
         if (gy > (unsigned)L) gy = (unsigned)L;
     }
