@@ -1348,6 +1348,7 @@ TEST(mistrallarge5_dflash2_declares_and_steps_mixed_window_and_nope) {
             b.encs.insert(b.encs.begin(), { p + w, iq8r });
     }
 
+    const auto encs = b.encs;
     RadBuildCtx ctx = build_ctx(0, 1);
     ctx.max_spec = 15;
     ctx.kv_dtype = RAD_F8E4M3;
@@ -1405,6 +1406,41 @@ TEST(mistrallarge5_dflash2_declares_and_steps_mixed_window_and_nope) {
     CHECK_EQ(count_issued(v[2], "qkv_norm_rope_kv_store"), 4);
     CHECK_EQ(count_issued(v[2], "rope"), 0);
     CHECK_EQ(count_issued(v[2], "kv_store"), 1);
+
+    /* This container holds the MTP head too. `drafter: mtp` runs that head at its own depth and
+     * leaves the DFlash2 weights unread; auto and dflash2 are the build above. */
+    RadParam opt{};
+    opt.key = "drafter";
+    opt.kind = RAD_P_STR;
+    f.kv.m.options = &opt;
+    f.kv.m.n_options = 1;
+    for (const char* pick : { "auto", "dflash2", "mtp" }) {
+        const bool mtp = !std::strcmp(pick, "mtp");
+        opt.sval = pick;
+        RadArchProbe pp{};
+        REQUIRE_EQ(mistrallarge5::probe(f.meta(), &pp), RAD_OK);
+        CHECK_EQ(pp.draft_depth, mtp ? 3 : 15);
+        CHECK_EQ(pp.draft_depth_fixed, mtp ? 0 : 1);
+        RadBuilder p;
+        p.encs = encs;
+        ctx.max_spec = mtp ? 3 : 15;
+        REQUIRE_EQ(mistrallarge5::declare(&p, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(p.drafter_name, std::string(mtp ? "mtp" : "dflash2"));
+        CHECK_EQ(mistrallarge5::models[0]->have_df, !mtp);
+        const std::set<std::string> src = sources(p);
+        CHECK_EQ(src.count("mtp_linear.weight"), (size_t)(mtp ? 1 : 0));
+    }
+    /* rad-convert's switch declares both, so both are written, and registers DFlash2 alone. */
+    opt.sval = "auto";
+    setenv("RADIANCE_ML5_BOTH_DRAFTERS", "1", 1);
+    RadBuilder both;
+    both.encs = encs;
+    ctx.max_spec = 15;
+    const int rc = mistrallarge5::declare(&both, f.meta(), &ctx);
+    unsetenv("RADIANCE_ML5_BOTH_DRAFTERS");
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(both.drafter_name, std::string("dflash2"));
+    CHECK_EQ(sources(both).count("mtp_linear.weight"), (size_t)1);
 }
 
 TEST(mistrallarge5_dflash2_tp2_replicated_and_sharded_and_refusals) {

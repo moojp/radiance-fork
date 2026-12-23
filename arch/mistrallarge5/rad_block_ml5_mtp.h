@@ -60,6 +60,7 @@ struct Ml5Mtp {
         bool       shortcut_moe = true; /* Nano true; Flash 422B false */
         bool       calib = false;
         bool       coupled = false;
+        bool       weights_only = false; /* rad-convert beside another drafter: declare, do not register */
         /* Selection view of the trunk head and this rank's shortlist ids when coupled with
          * --draft-vocab (empty = full vocabulary). */
         const char* head_src = nullptr;
@@ -368,7 +369,7 @@ struct Ml5Mtp {
             dd.kind = RAD_DRAFT_HISTORY;
             dd.depth = 0;
             dd.mask_token = -1;
-            return rad_declare_drafter(b, &dd);
+            return w.weights_only ? RAD_OK : rad_declare_drafter(b, &dd);
         }
         const int64_t T = g.max_tok;
         branch2 = moe_branch2;
@@ -496,7 +497,7 @@ struct Ml5Mtp {
             dd.proposal = w.didx;
             dd.proposal_pitch = kDraftTopR;
         }
-        return rad_declare_drafter(b, &dd);
+        return w.weights_only ? RAD_OK : rad_declare_drafter(b, &dd);
     }
 
     /* The rows a pass runs its MoE and head on: the proposal rows of a history pass, every row of

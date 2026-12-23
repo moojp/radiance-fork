@@ -511,6 +511,19 @@ static bool dflash2_named(const RadModelMeta* meta) {
     return da && std::strstr(da, "DFlash2");
 }
 
+/* A container may hold both drafters. The `drafter` option picks the one a serve runs: auto and
+ * dflash2 take DFlash2 when the container names it, mtp leaves it unread and runs the release's
+ * head. rad-convert takes no plugin options, so RADIANCE_ML5_BOTH_DRAFTERS=1 in its environment
+ * declares both, which writes both; a serve never declares two. */
+static bool dflash2_wanted(const RadModelMeta* meta) {
+    if (!dflash2_named(meta)) return false;
+    return std::strcmp(rad_param_gets(meta->options, meta->n_options, "drafter", "auto"), "mtp") != 0;
+}
+static bool both_drafters() {
+    const char* e = std::getenv("RADIANCE_ML5_BOTH_DRAFTERS");
+    return e && e[0] == '1' && !e[1];
+}
+
 static bool dflash2_taps_valid(const RadModelMeta* meta, int64_t n_blocks, int* out, int max_taps,
                                int* n_out) {
     const char* ids = rad_meta_gets(meta, "draft.dflash_config.target_layer_ids", nullptr);
@@ -937,6 +950,7 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
     w.shortcut_moe = m.s.mtp_shortcut_moe;
     w.calib = m.mtp_calib;
     w.coupled = !m.mtp_calib && ctx->draft_coupling != 0;
+    w.weights_only = m.want_df;
     w.route = w.shortcut_moe ? m.route : ActQ{};
     if (w.coupled && !m.draft_vocab.empty()) {
         RadEncoding de{};
@@ -1066,9 +1080,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 s.n_mtp > 0 && s.n_sub >= m.calib_layer_lo &&
                                 s.n_sub < m.calib_layer_hi;
     m.mtp_calib = want_mtp_calib;
-    if (rad_ctx_draft_head(ctx) != 0 && dflash2_named(meta)) {
+    if (rad_ctx_draft_head(ctx) != 0 && dflash2_wanted(meta)) {
         m.want_df = true;
-        m.want_mtp = want_mtp_calib;
+        m.want_mtp = want_mtp_calib || (both_drafters() && s.n_mtp > 0);
     } else {
         m.want_mtp = rad_ctx_draft_head(ctx) != 0 || want_mtp_calib;
     }
@@ -1373,7 +1387,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                    { m.logit_input }, { m.logits });
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
-    else if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
+    if (m.want_mtp && (!m.want_df || both_drafters())) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
              "sparse attention, %d dense FFN, %d shortcut MoE (%zu pruned override(s), %zu local "
@@ -1513,7 +1527,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     out->shape_probe_ok = 1;
     out->kv_fp8_ok = 1;
     out->ar_slots_bounded = 1;
-    if (dflash2_named(meta)) {
+    if (dflash2_wanted(meta)) {
         Shape s{};
         int taps[Model::MAX_TAPS] = {};
         if (read_shape(meta, s) != RAD_OK ||
@@ -1552,6 +1566,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_PROBE(mistrallarge5)
 static const char* const kMtpDraftHeadQ2[] = { "auto", "on", "off" };
 static const char* const kExpertSplit[] = { "experts", "width" };
+static const char* const kDrafter[] = { "auto", "dflash2", "mtp" };
 static const RadOptionSpec kOptions[] = {
     { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
       "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
@@ -1564,10 +1579,13 @@ static const RadOptionSpec kOptions[] = {
     { "expert-split", RAD_OPT_ENUM, "experts", kExpertSplit, 2,
       "TP expert sharding: experts keeps whole experts per rank (default, best prefill), "
       "width slices every expert across ranks (faster Flash decode)" },
+    { "drafter", RAD_OPT_ENUM, "auto", kDrafter, 3,
+      "which drafter a container holding both runs: auto and dflash2 take DFlash2, mtp the "
+      "release's MTP head" },
 };
-extern "C" int rad_plugin_option_count(void) { return 4; }
+extern "C" int rad_plugin_option_count(void) { return 5; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i >= 0 && i < 4 ? &kOptions[i] : nullptr;
+    return i >= 0 && i < 5 ? &kOptions[i] : nullptr;
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
