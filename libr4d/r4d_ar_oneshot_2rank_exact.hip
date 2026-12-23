@@ -29,9 +29,11 @@
 #include "r4d_ar_wres.h"    // NemoChonk wide-residual write fused with the two-rank exact all-reduce
 #include "r4d_ar_arc.h"     // the lossless chunk codec of the coded pushes
 #include "r4d_ar_arc2.h"    // two-rank coded slot layout and wave-coalesced pack/sum/unpack
+#include "r4d_ar_form.h"    // which form each launch took
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -1942,6 +1944,19 @@ int r4d_ar_coded2_ok(long n16, long slot_stride16) {
 /* Bytes a slot needs to hold the coded form of any message of up to n16 chunks. */
 long r4d_ar_coded2_bytes(long n16) { return (long)r4d_arc2_bytes((n16 + 31) / 32 * 32); }
 
+/* Which form each two-rank launch took (r4d_ar_form.h). */
+static R4dArForms g_ar_forms;
+void r4d_ar_form_note(int site, bool coded, long n16, long slot16) {
+  if (!g_ar_forms.add(site, coded, n16)) return;
+  char line[256];
+  (void)r4d_ar_form_line(line, sizeof line, site, coded, n16, slot16);
+  std::fprintf(stderr, "%s\n", line);
+}
+extern "C" __attribute__((visibility("default")))
+int r4d_ar_form_row(int i, const char** site, const char** form, long long* calls, long long* bytes) {
+  return g_ar_forms.row(i, site, form, calls, bytes);
+}
+
 /* Test hooks (r4d_selftest). */
 static int g_ar_form = -1;
 extern "C" void r4d_ar_form_pin(int form) { g_ar_form = form; }
@@ -2110,8 +2125,10 @@ void r4d_ar_hc_write(long peer_scratch, long my_scratch, long peer_flags, long m
     K.S = stg ? stg : 1;
     if (chain) r4d_ar_hc_write_coded_staged_kernel<0, r4dchain><<<nb, nt, 0, st>>>(K);
     else       r4d_ar_hc_write_coded_staged_kernel<0, R4dUnchained><<<nb, nt, 0, st>>>(K);
+    r4d_ar_form_note(R4D_ARS_HC_WRITE, true, n16, slot_stride16);
     return;
   }
+  r4d_ar_form_note(R4D_ARS_HC_WRITE, false, n16, slot_stride16);
   if (ar_reg_form(n16, nb, nt, hc, stage)) {
     if (g_ar_late_push) K.drain = 4;
     if (chain) r4d_ar_hc_write_reg_kernel<r4dchain><<<nb, nt, 0, st>>>(K);
@@ -2206,7 +2223,11 @@ int r4d_ar_gather_hc_write(long peer_scratch, long my_scratch, long peer_flags, 
     } else {
       r4d_ar_hc_write_coded_staged_kernel<1, R4dUnchained><<<nb, nt, 0, st>>>(K);
     }
-  } else if (!by_inv && ar_reg_form(n16, nb, nt, hc, stage)) {
+    r4d_ar_form_note(R4D_ARS_GATHER_HC_WRITE, true, n16, slot_stride16);
+    return (int)hipGetLastError();
+  }
+  r4d_ar_form_note(R4D_ARS_GATHER_HC_WRITE, false, n16, slot_stride16);
+  if (!by_inv && ar_reg_form(n16, nb, nt, hc, stage)) {
     if (g_ar_late_push) K.drain = 4;
     if (chain) r4d_ar_gather_hc_write_reg_kernel<r4dchain><<<nb, nt, 0, st>>>(K);
     else       r4d_ar_gather_hc_write_reg_kernel<R4dUnchained><<<nb, nt, 0, st>>>(K);
@@ -2270,8 +2291,7 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
   K.S             = 1;
 
   /* 1. Lossless coded staged prefill path (BF16, >= 512 KiB), on either mailbox. */
-  if (dtype == 0 && g_ar_form != 0 && n16 >= 32768 &&
-      r4d_ar_coded2_ok(n16, slot_stride16)) {
+  if (g_ar_form != 0 && r4d_ar_oneshot_coded(dtype, n16, r4d_ar_coded2_ok(n16, slot_stride16))) {
     int nb_c = nb;
     if (nb_c > n16 / 32) nb_c = n16 / 32;
     int S = 1;
@@ -2287,8 +2307,10 @@ void r4d_ar_oneshot_2rank_exact(long peer_scratch, long my_scratch, long peer_fl
     K.S = S;
     if (chain) r4d_ar_oneshot_2rank_exact_coded_staged_kernel<r4dchain><<<nb_c, nt, 0, st>>>(K);
     else       r4d_ar_oneshot_2rank_exact_coded_staged_kernel<R4dUnchained><<<nb_c, nt, 0, st>>>(K);
+    r4d_ar_form_note(R4D_ARS_ONESHOT, true, n16, slot_stride16);
     return;
   }
+  if (dtype == 0) r4d_ar_form_note(R4D_ARS_ONESHOT, false, n16, slot_stride16);
 
   /* 2. Register-cached P2P decode / small-message path (<= 4 words/thread, right-sized grid). */
   if (!stage && g_ar_form != 0) {
@@ -2406,8 +2428,10 @@ void r4d_ar_wres_write(long peer_scratch, long my_scratch, long peer_flags, long
     K.S = stg ? stg : 1;
     if (chain) r4d_ar_wres_write_coded_staged_kernel<r4dchain><<<nb, nt, 0, st>>>(K);
     else       r4d_ar_wres_write_coded_staged_kernel<R4dUnchained><<<nb, nt, 0, st>>>(K);
+    r4d_ar_form_note(R4D_ARS_WRES_WRITE, true, n16, slot_stride16);
     return;
   }
+  r4d_ar_form_note(R4D_ARS_WRES_WRITE, false, n16, slot_stride16);
   if (ar_reg_form(n16, nb, nt, ns, stage)) {
     if (g_ar_late_push) K.drain = 4;
     if (chain) r4d_ar_wres_write_reg_kernel<r4dchain><<<nb, nt, 0, st>>>(K);

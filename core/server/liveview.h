@@ -168,6 +168,12 @@ struct LinkStat {
     std::vector<Route> ar_routes;
     int64_t ar_uncounted_calls = 0;
     bool    ar_traffic = false;
+    /* The two-rank bf16 collectives by the form the kernel library launched: coded (about 12.1 bits
+     * a value), plain, or plain at or above the coded form's floor. Launches and payload bytes over
+     * both ranks since the process started; a pass played back from a tape adds nothing, its form
+     * being the one it was recorded with. Only rows that ran. Empty where the library keeps none. */
+    struct Form { std::string site, form; int64_t calls = 0, bytes = 0; };
+    std::vector<Form> ar_forms;
 };
 
 /* How the ranks ran their passes, summed over ranks (see Ctx::PassCounts). A played pass costs

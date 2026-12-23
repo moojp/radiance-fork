@@ -24,6 +24,8 @@
 
 #include "rad_align.h"
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -369,6 +371,22 @@ int Engine::run_server() {
                         s.link.ar_uncounted_calls += tr[(size_t)r].uncounted;
                     }
                 }
+            }
+            /* Which form the two-rank collectives' launches took (libr4d/r4d_ar_form.h). */
+            s.link.ar_forms.clear();
+            for (const Plugin& pl : reg_->plugins()) {
+                using FormRow = int (*)(int, const char**, const char**, long long*, long long*);
+                const auto row = pl.handle ? reinterpret_cast<FormRow>(dlsym(pl.handle, "r4d_ar_form_row"))
+                                           : nullptr;
+                if (!row) continue;
+                const int n = row(-1, nullptr, nullptr, nullptr, nullptr);
+                for (int i = 0; i < n; ++i) {
+                    const char* site = ""; const char* form = "";
+                    long long calls = 0, bytes = 0;
+                    row(i, &site, &form, &calls, &bytes);
+                    if (calls > 0) s.link.ar_forms.push_back({ site, form, calls, bytes });
+                }
+                break;
             }
             /* KV streaming: only rank 0's resolve counters are read -- every rank sees the same
              * misses by design -- so the figure takes the world factor to reach all cards, the

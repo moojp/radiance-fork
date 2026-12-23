@@ -834,6 +834,12 @@ HttpResponse Server::handle_stats(const HttpRequest& req) {
                 l["ar_routes"] = std::move(jroutes);
                 l["ar_uncounted_calls"] = s.link.ar_uncounted_calls;
             }
+            if (!s.link.ar_forms.empty()) {
+                json forms = json::object();
+                for (const auto& f : s.link.ar_forms)
+                    forms[f.site][f.form] = { { "calls", f.calls }, { "bytes", f.bytes } };
+                l["ar_forms"] = std::move(forms);
+            }
             o["link"] = std::move(l);
         }
         if (s.passes.present) {

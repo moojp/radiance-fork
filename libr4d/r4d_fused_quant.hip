@@ -35,6 +35,7 @@
 #include "r4d.h"
 #include "r4d_ar_seq.h"   // the all-reduce sequence step the fused all-reduce + norm takes
 #include "r4d_ar_arc2.h"  // two-rank lossless coded push/sum/unpack (12.1 bits per bf16)
+#include "r4d_ar_form.h"  // which form each launch took
 #include "r4d_ar_wide.h"  // the four-rank wide all-reduce transport (ar_rmsnorm_had_quant_iq8r_4rank)
 #include "r4d_quant_args.h"
 #include "r4d_emit.h"
@@ -5232,7 +5233,10 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
      * register cache); the register forms only over P2P. */
     const bool cod = hi8 && qz && coded && (!nthreads || nthreads == 1024) && (wpr % 32 == 0) &&
                      r4d_arc2_bytes(n16) <= (size_t)slot_stride16 * 16u;
-    if (wire == 0 && (cod || !stage) && !wp && (hi8 || !qz) && (((uintptr_t)x & 15u) == 0u)) {
+    const bool fast = wire == 0 && (cod || !stage) && !wp && (hi8 || !qz) && (((uintptr_t)x & 15u) == 0u);
+    if (hi8 && qz && wire == 0 && !(fast && cod))
+        r4d_ar_form_note(R4D_ARS_RMSNORM, false, n16, slot_stride16);
+    if (fast) {
         if (cod) {
             const int stg = (!chain && drain != 4 && nb > 8 && n16 >= 262144L &&
                              nb * 16 <= nbw && M >= nb * 16) ? 16
@@ -5269,6 +5273,7 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
 #undef R4D_ARQCD_S
 #undef R4D_ARQCD_K
                 if (emit_rc != RAD_OK) return -4;
+                r4d_ar_form_note(R4D_ARS_RMSNORM, true, n16, slot_stride16);
                 return hipGetLastError() == hipSuccess ? 0 : -4;
             }
             constexpr size_t kCodedMaxDynLds = 49152u;
@@ -5294,6 +5299,7 @@ static int ar_rmsnorm_quant_launch(long peer_scratch, long my_scratch, long peer
 #undef R4D_ARQC_S
 #undef R4D_ARQC_K
             if (emit_rc != RAD_OK) return -4;
+            r4d_ar_form_note(R4D_ARS_RMSNORM, true, n16, slot_stride16);
             return hipGetLastError() == hipSuccess ? 0 : -4;
         }
         const int max_rpb = (M + nb - 1) / nb;
@@ -5573,8 +5579,10 @@ extern "C" int r4d_ar_gather_rmsnorm_had_quant_i8g(
 #undef R4D_AGQC_S
 #undef R4D_AGQC_K
         if (emit_rc != RAD_OK) return -4;
+        r4d_ar_form_note(R4D_ARS_GATHER_RMSNORM, true, n16, slot_stride16);
         return hipGetLastError() == hipSuccess ? 0 : -4;
     }
+    r4d_ar_form_note(R4D_ARS_GATHER_RMSNORM, false, n16, slot_stride16);
 
     // 2A. Direct-in-register decode/verify path (P2P, inv_given, 512 <= n <= 4096, n % 256 == 0).
     if (!stage && !nthreads && inv_given && n >= 512 && n <= 4096 && (wpr % 32 == 0)) {

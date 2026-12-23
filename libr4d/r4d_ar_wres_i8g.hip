@@ -29,6 +29,7 @@
 
 #include "r4d.h"
 #include "r4d_ar_arc2.h"
+#include "r4d_ar_form.h"
 #include "r4d_ar_seq.h"
 #include "r4d_ar_wres.h"
 #include "r4d_ar_wres_i8g.h"
@@ -2068,6 +2069,7 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
 #undef R4D_ARWI_CD_S
 #undef R4D_ARWI_CD
             if (emit_rc != RAD_OK) return -4;
+            r4d_ar_form_note(R4D_ARS_WRES_WRITE_READ, true, n16, slot_stride16);
             return hipGetLastError() == hipSuccess ? 0 : -4;
         }
         const int stg = (drain != 4 && n16 >= 65536L &&
@@ -2094,8 +2096,10 @@ extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
 #undef R4D_ARWI_CS_S
 #undef R4D_ARWI_CS
         if (emit_rc != RAD_OK) return -4;
+        r4d_ar_form_note(R4D_ARS_WRES_WRITE_READ, true, n16, slot_stride16);
         return hipGetLastError() == hipSuccess ? 0 : -4;
     }
+    r4d_ar_form_note(R4D_ARS_WRES_WRITE_READ, false, n16, slot_stride16);
 
     /* 2A. Direct-in-register decode / verify path (P2P, 512 <= n <= 4096, n % 256 == 0). */
     if (!stage && reg_cache && A.n >= 512 && (wpr % 32 == 0)) {

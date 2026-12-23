@@ -9,9 +9,12 @@
  *   Bottleneck  the slowest hop of a card's path, root port included
  *   Weights     round(4 * (rate / max)^2): two Gen4 x8 links give 4,1,0,4,0,1,4,4, the
  *               repaired ones 4 and 1; a card whose path says nothing leaves the weights unknown
+ *
+ * And the two-rank collectives' form counters and coded floor (libr4d/r4d_ar_form.h).
  */
 #include "rad_test.h"
 
+#include "r4d_ar_form.h"
 #include "r4d_ar_links.h"
 
 #include <cmath>
@@ -187,3 +190,51 @@ TEST(a_silent_path_has_no_rate_and_no_weights) {
 }
 
 RAD_TEST_MAIN()
+
+/* A bf16 one-shot goes coded from exactly 262144 values (512 KiB), if the message fits the form. */
+TEST(r4d_ar_form_one_shot_floor) {
+    const auto words = [](long elems) { return elems * 2 / 16; };
+    CHECK(!r4d_ar_oneshot_coded(0, words(262136), true));
+    CHECK(r4d_ar_oneshot_coded(0, words(262144), true));
+    CHECK(r4d_ar_oneshot_coded(0, words(262400), true));
+    CHECK(!r4d_ar_oneshot_coded(0, words(262144), false));
+    CHECK(!r4d_ar_oneshot_coded(2, 262144 * 4 / 16, true));   /* fp32 has no coded form */
+}
+
+/* Each launch lands in its own site and form, a plain launch at the floor in the row that says so,
+ * and only the first of a row asks for the line. */
+TEST(r4d_ar_form_counts_by_site_and_form) {
+    static R4dArForms t;
+    const auto get = [&](const std::string& site, const std::string& form, long long* bytes) {
+        const int n = t.row(-1, nullptr, nullptr, nullptr, nullptr);
+        for (int i = 0; i < n; ++i) {
+            const char *s = nullptr, *f = nullptr;
+            long long c = 0;
+            t.row(i, &s, &f, &c, bytes);
+            if (site == s && form == f) return c;
+        }
+        return -1ll;
+    };
+    long long b = 0;
+    CHECK(t.add(R4D_ARS_WRES_WRITE, true, 32768));
+    CHECK(!t.add(R4D_ARS_WRES_WRITE, true, 65536));
+    CHECK(t.add(R4D_ARS_WRES_WRITE, false, 32767));
+    CHECK(t.add(R4D_ARS_WRES_WRITE, false, 32768));
+    CHECK(t.add(R4D_ARS_ONESHOT, false, 32768));
+    CHECK_EQ(get("wres_write", "coded", &b), 2ll);
+    CHECK_EQ(b, (32768ll + 65536ll) * 16);
+    CHECK_EQ(get("wres_write", "plain", &b), 1ll);
+    CHECK_EQ(b, 32767ll * 16);
+    CHECK_EQ(get("wres_write", "plain_over_floor", &b), 1ll);
+    CHECK_EQ(get("oneshot", "coded", &b), 0ll);
+    CHECK_EQ(get("oneshot", "plain_over_floor", &b), 1ll);
+    CHECK_EQ(get("gather_rmsnorm_had_quant", "plain", &b), 0ll);
+    CHECK_EQ(get("no_such_site", "coded", &b), -1ll);
+
+    char line[256];
+    r4d_ar_form_line(line, sizeof line, R4D_ARS_WRES_WRITE, false, 32769, 32768);
+    const std::string s = line;
+    CHECK(s.find("wres_write") != std::string::npos);
+    CHECK(s.find("PLAIN") != std::string::npos);
+    CHECK(s.find("not of whole") != std::string::npos);
+}

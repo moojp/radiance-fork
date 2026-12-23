@@ -10,6 +10,7 @@
 #include "r4d_chain.h"
 #include "r4d_ihc.h"
 #include "r4d_ar_wres_i8g.h"
+#include "r4d_ar_form.h"
 
 #define RAD_AR_PFX      r4d
 #define RAD_AR_UPFX     R4D
@@ -20,6 +21,8 @@
 #define RAD_AR_EXTENDED 1
 
 #include "rad_ar_entry.h"
+static_assert((int)R4D_AR_CODED_MIN_BYTES == (int)R4D_AR_CODED_MIN16 * 16,
+              "the entry and the one-shot's launcher put the coded push's floor at the same size");
 
 int r4d_ihc_junction_args(const RadArgs* a, r4d_ihc::R4dIhcJunction* o);
 

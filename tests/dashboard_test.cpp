@@ -122,6 +122,7 @@ void populated(LiveSnapshot& s) {
     s.link.ssd_reads = 4; s.link.ssd_bytes = 400; s.link.stream_bytes = 700;
     s.link.prefetched = 2; s.link.prefetch_bytes = 300; s.link.staged_bytes = 200;
     s.link.kv_streaming = true; s.link.kv_stream_active = true; s.link.kv_stream_bytes = 600;
+    s.link.ar_forms = { { "wres_write", "coded", 12, 3145728 }, { "wres_write", "plain", 4, 73728 } };
     s.passes.present = true;
     s.passes.played = 10; s.passes.recorded = 2;
 }
@@ -221,6 +222,11 @@ TEST(stats_carries_the_engine_the_requests_and_the_snapshot) {
     CHECK_EQ(s["link"].value("kv_stream_bytes", (int64_t)0), (int64_t)600);
     CHECK(s["link"].value("kv_streaming", false));
     CHECK(s["link"].value("kv_stream_active", false));
+    const json& wf = s["link"]["ar_forms"]["wres_write"];
+    CHECK_EQ(wf["coded"].value("calls", (int64_t)0), (int64_t)12);
+    CHECK_EQ(wf["coded"].value("bytes", (int64_t)0), (int64_t)3145728);
+    CHECK_EQ(wf["plain"].value("calls", (int64_t)0), (int64_t)4);
+    CHECK(!wf.contains("plain_over_floor"));
     CHECK_EQ(s["passes"].value("played", (int64_t)0), (int64_t)10);
     CHECK_EQ(s["ckpt_evictions"].value("store_full", (int64_t)0), (int64_t)3);
     CHECK_EQ(s["hit_cuts"].value("no_snapshot", (int64_t)0), (int64_t)2);
