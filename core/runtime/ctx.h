@@ -22,6 +22,7 @@
 #include "residency.h"
 #include "rowprefetch.h"
 #include "stager.h"
+#include "tail.h"
 #include "wtab.h"
 #include "device/device.h"
 
@@ -378,6 +379,43 @@ public:
     void xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride, int n);
     void xp_close();
     bool xp_on() const { return xp_ != nullptr; }
+
+    /* Modular off-rank expert tail backend (tail.h), e.g. GpuTail for static Tier::PeerVRAM. Sits
+     * beside the untouched CPU tail (ct_): when attached and serving a layer, tail_* dispatches
+     * through it (including PassTape host steps so every replay gets fresh hardware signals);
+     * otherwise calls fall through unchanged to ct_. */
+    void tail_attach(std::unique_ptr<ExpertTail> t);
+    void tail_close();
+    bool tail_on() const { return tail_ != nullptr; }
+    ExpertTail* tail_backend() const { return tail_.get(); }
+    bool tail_serves(int32_t layer, TailTile* out = nullptr) const;
+    int  tail_post(const RadTailPost* d);
+    int  tail_merge(rad_buf edn, int64_t n_embd);
+    int  tail_merge_add(rad_buf y, int64_t n_embd, int64_t r0, int64_t rows);
+    bool tail_failed() const { return tail_ && tail_->failed(); }
+    bool tail_wedged() const { return tail_wedged_ || (tail_ && tail_->wedged()); }
+    void tail_collect_discardable(std::vector<std::pair<const void*, int64_t>>* out) const {
+        if (tail_) tail_->collect_discardable(out);
+    }
+    void tail_kick();
+    void tail_idle();
+    int  tail_quiesce();
+    void tail_poll();
+    TailMetrics tail_snapshot() const;
+
+    /* Minimal Ctx accessors for ExpertTail implementations (keeps backends decoupled from Ctx
+     * internals). */
+    int  tail_rank() const { return rank_; }
+    int  tail_device() const { return device_; }
+    RadStream tail_stream() const { return stream_; }
+    RadStream tail_cur_stream() const { return cur_stream(); }
+    void* tail_buf_ptr(rad_buf b) { return buf_ptr(b); }
+    void tail_fail_step(int rc, std::string msg) { step_fail_ = std::move(msg); step_status_ = rc; }
+    int  step_status() const { return step_status_; }
+    Registry* tail_registry() const { return registry_; }
+    const Program* tail_program() const { return program_; }
+    const ResidencyTable* tail_residency() const { return residency_; }
+    int  tail_lane() const { return lane_; }
     /* The CPU tail (cputail.h): host-pool experts computed on the CPU at decode. ct_open at
      * bringup under RADIANCE_CPU_TAIL=1, after placement has made its pinned pools. ct_post
      * returns 1 when it issued its kernel, and the block must then issue ct_merge. */
@@ -662,7 +700,13 @@ private:
     enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
                               kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
                               kTapeKvStage = 7, kTapeKvStageAfter = 8,
-                              kTapeCtTable = 9 };   /* the CPU tail's early refresh (cputail.cpp) */
+                              kTapeCtTable = 9,   /* the CPU tail's early refresh (cputail.cpp) */
+                              kTapeTailPost = 10, kTapeTailMerge = 11, kTapeTailMergeAdd = 12 };
+    /* Modular ExpertTail host steps re-run on every PassTape replay (fresh hardware signals). */
+    struct TapeTailMerge {
+        rad_buf buf = 0;
+        int64_t n_embd = 0, r0 = 0, rows = 0;
+    };
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};
@@ -694,6 +738,8 @@ private:
         std::vector<TapeHost>  host;
         std::vector<std::pair<int, RadRouting>> route;
         std::vector<TapeXp> xp;
+        std::vector<RadTailPost> tail_post;
+        std::vector<TapeTailMerge> tail_merge;
         /* What the recording added to the Ctx's counters, and the bookkeeping it ended on. */
         int64_t  issues = 0, ar_calls = 0, ar_bytes = 0, stream_waits = 0, host_syncs = 0;
         LinkTraffic traffic;      /* what the recording added to the kernel library's count */
@@ -849,6 +895,9 @@ private:
     void xp_free(XpState& x);
     /* The CPU tail's state (cputail_state.h), null while it is off. */
     std::unique_ptr<CtState> ct_;
+    /* Modular off-rank expert tail backend (tail.h), null while off. */
+    std::unique_ptr<ExpertTail> tail_;
+    bool tail_wedged_ = false;
     /* Set by ct_post when a layer's GEMM tables do not exist yet (their first issue is later in this
      * pass): the pass goes on the card whole, but the next issue of the same key will hand experts to
      * the CPU, so run_pass keeps no recording made under it (the audit would see other stretches). */

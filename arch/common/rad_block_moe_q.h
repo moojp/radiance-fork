@@ -2931,9 +2931,32 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
-    /* The CPU tail: host-pool experts leave the GEMMs' runs and are computed on the CPU. */
-    bool ct_posted = false;
-    if (ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
+    /* Off-rank expert tail: either a modular ExpertTail backend (e.g. GpuTail serving static
+     * Tier::PeerVRAM via RadTailPost) or the untouched CPU tail (via frozen RadCpuTail). When
+     * neither is armed, both checks return 0 and the block pays zero overhead. */
+    int ct_mode = 0;   /* 0 = off, 1 = edn merge before gather, 2 = partial-gather merge_add after gather */
+    const bool ext_on = rad_tail_on(c_) != 0;
+    const bool cpu_on = rad_cpu_tail_on(c_) != 0;
+    int t_rows = 16, t_slots = 256, t_gmerge = 0;
+    const bool ext_tail = ext_on && rad_tail_serves(c_, (int)layer, &t_rows, &t_slots, &t_gmerge) > 0;
+    const bool tile_ok = rows <= t_rows && rows * k <= t_slots;
+    const bool run_gather = op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6);
+    if (ext_tail && !op_pgu) {
+        RadTailPost tp{};
+        tp.struct_size = (uint32_t)sizeof(tp);
+        tp.layer = layer;
+        tp.r0 = r0; tp.rows = rows; tp.top_k = k; tp.n_reg = n_reg;
+        tp.n_embd = g.n_embd; tp.a_group = gin_g;
+        tp.wq[0] = ct_wq[0]; tp.wq[1] = ct_wq[1]; tp.wmax = c.n_ff_exp;
+        tp.sorted = w.sorted; tp.eoff = w.eoff; tp.aq = gin_q; tp.as = gin_s;
+        tp.ew = w.ew;
+        tp.inv = scatter_inv ? w.inv : 0;
+        tp.ew_f32 = (c.sigmoid_router || c.ext_router) ? 1 : 0;
+        tp.gather_tail = (t_gmerge && !op_dn_bias && run_gather) ? 1 : 0;
+        ct_mode = rad_tail_post(c_, &tp);
+        /* Never fall through and dereference foreign PeerVRAM pointers on the rank GPU. */
+        if (ct_mode <= 0) return;
+    } else if (ct_ok && tile_ok && !op_pgu && cpu_on) {
         RadCpuTail d{};
         d.layer = layer;
         d.r0 = r0; d.rows = rows; d.top_k = k; d.n_reg = n_reg;
@@ -2941,7 +2964,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
         d.parts = ct_parts.data();
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
-        ct_posted = rad_cpu_tail_post(c_, &d) > 0;
+        ct_mode = rad_cpu_tail_post(c_, &d);
     }
     /* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts:
      * `eoff` sliced at its base, as the protected experts' pair does, and its own class runs --
@@ -2971,9 +2994,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             rad_issue(c_, co.op[which], o, (int)n, rows);
         }
     };
-    const bool use_gu_gated = op_gu_gated && !ct_posted && !split_on && !op_gu_bias;
-    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !split_on &&
-                                  !op_gu_bias;
+    const bool use_gu_gated = op_gu_gated && (!ct_mode || ext_tail) && !split_on && !op_gu_bias;
+    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && (!ct_mode || ext_tail) &&
+                                  !split_on && !op_gu_bias;
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
@@ -3043,7 +3066,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
          * zeroes what no cohort routed. */
         issue_cohorts(1, w_dn, w_dns, brows(gq_exp.a.cq(), rows * k),
                       brows(gq_exp.a.cs(), rows * k), brows(w.edn, rows * k));
-    if (ct_posted) (void)rad_cpu_tail_merge(c_, w.edn, g.n_embd);
+    if (ct_mode == 1) {
+        if (ext_tail) (void)rad_tail_merge(c_, w.edn, g.n_embd);
+        else          (void)rad_cpu_tail_merge(c_, w.edn, g.n_embd);
+    }
     if (op_dn_bias)
         RAD_ISSUE_N(c_, op_dn_bias, rows, brows(w.edn, rows * k), RAD_W(w_dn_bias),
                     brows(w.eoff, ne + 1));
@@ -3135,12 +3161,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
 
     /* The gather last, since with the fold it reads the shared arm (`sout`, `sgate`); it writes
      * the block's delta into `h.x`. */
-    if (op_combine || !gather_taken(g, T, gather_out_rows, gather_out_rows6))
+    if (run_gather)
         RAD_ISSUE_N(c_, op_gather, rows, brows(w.edn, rows * k), brow_slice(w.ew, r0, rows, k),
                     brows(gather_inv ? w.inv : w.sorted, rows * k),
                     gfold ? brow_slice(w.sout, r0, rows, g.n_embd) : RAD_NONE,
                     gfold ? brow_slice(w.sgate, r0, rows, 1) : RAD_NONE,
                     brow_slice(op_combine ? w.moe : w.h.x, r0, rows, g.n_embd));
+    if (ct_mode == 2)
+        (void)rad_tail_merge_add(c_, op_combine ? w.moe : w.h.x, g.n_embd, r0, rows);
     if (op_moe_ar)
         RAD_ISSUE_N(c_, op_moe_ar, rows * g.n_embd,
                     brow_slice(w.moe, r0, rows, g.n_embd), RAD_NONE);
@@ -3300,15 +3328,22 @@ inline bool MoeQ::calib_rows_write(const char* dir, int rank) const {
 inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) const {
     vl_mask_ = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
+    int64_t step_rows_cap = c.rows;
+    int t_rows = 0, t_slots = 0;
+    if (rad_tail_on(c_) && rad_tail_serves(c_, (int)layer, &t_rows, &t_slots, nullptr) > 0 &&
+        t_rows > 0 && t_slots > 0 && c.top_k > 0) {
+        const int64_t cap = std::min<int64_t>(t_rows, std::max<int64_t>(1, t_slots / c.top_k));
+        if (cap < step_rows_cap) step_rows_cap = cap;
+    }
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
-    if (cut && T > c.rows) {
+    if (cut && T > step_rows_cap) {
         /* A checkpoint inside a step wider than a pass: the passes start again at the checkpoint
          * (as HyperConn::read_pieces does), so the rows before it are passed as a chunk ending
          * there passes them, and the rows after it as the next chunk would. */
         for (int64_t a = 0; a < T; a = ck > a ? ck : T) {
             const int64_t b = ck > a ? ck : T;
-            for (int64_t r0 = a; r0 < b; r0 += c.rows)
-                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows);
+            for (int64_t r0 = a; r0 < b; r0 += step_rows_cap)
+                pass(c_, T, r0, b - r0 < step_rows_cap ? b - r0 : step_rows_cap);
         }
         route_report(c_);
         return;
@@ -3326,8 +3361,15 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) 
 }
 
 inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {
-    for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
-        const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
+    int64_t step_rows_cap = c.rows;
+    int t_rows = 0, t_slots = 0;
+    if (rad_tail_on(c_) && rad_tail_serves(c_, (int)layer, &t_rows, &t_slots, nullptr) > 0 &&
+        t_rows > 0 && t_slots > 0 && c.top_k > 0) {
+        const int64_t cap = std::min<int64_t>(t_rows, std::max<int64_t>(1, t_slots / c.top_k));
+        if (cap < step_rows_cap) step_rows_cap = cap;
+    }
+    for (int64_t r0 = 0; r0 < T; r0 += step_rows_cap) {
+        const int64_t n = (T - r0 < step_rows_cap) ? (T - r0) : step_rows_cap;
         pass(c_, T, r0, n, true, beside, ext_scatter);
     }
     route_report(c_);

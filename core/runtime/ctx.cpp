@@ -65,6 +65,94 @@ int Ctx::init(const CtxDesc& d) {
     return RAD_OK;
 }
 
+void Ctx::tail_attach(std::unique_ptr<ExpertTail> t) {
+    tail_close();
+    tail_ = std::move(t);
+}
+
+void Ctx::tail_close() {
+    if (tail_) {
+        tail_->close();
+        if (tail_->wedged()) tail_wedged_ = true;
+        tail_.reset();
+    }
+}
+
+bool Ctx::tail_serves(int32_t layer, TailTile* out) const {
+    if (!tail_ || !tail_->serves(layer)) return false;
+    if (out) *out = tail_->tile();
+    return true;
+}
+
+int Ctx::tail_post(const RadTailPost* d) {
+    if (!d || d->struct_size < sizeof(RadTailPost) || !tail_ || !tail_->serves(d->layer))
+        return 0;
+    int rc = 0;
+    if (rec_) {
+        RadTailPost copy = *d;
+        TapeStep st;
+        st.kind = kTapeTailPost;
+        st.a = (int32_t)rec_->tail_post.size();
+        rec_->tail_post.push_back(copy);
+        rc = tape_host(st, [&] { return tail_->post(*this, copy); });
+    } else {
+        rc = tail_->post(*this, *d);
+    }
+    if (rc < 0 && step_status_ >= 0) step_status_ = rc;
+    return rc;
+}
+
+int Ctx::tail_merge(rad_buf edn, int64_t n_embd) {
+    if (!tail_) return RAD_OK;
+    if (!rec_) return tail_->merge(*this, edn, n_embd);
+    TapeTailMerge tm{};
+    tm.buf = edn;
+    tm.n_embd = n_embd;
+    TapeStep st;
+    st.kind = kTapeTailMerge;
+    st.a = (int32_t)rec_->tail_merge.size();
+    rec_->tail_merge.push_back(tm);
+    return tape_host(st, [&] { return tail_->merge(*this, edn, n_embd); });
+}
+
+int Ctx::tail_merge_add(rad_buf y, int64_t n_embd, int64_t r0, int64_t rows) {
+    if (!tail_) return RAD_OK;
+    if (!rec_) return tail_->merge_add(*this, y, n_embd, r0, rows);
+    TapeTailMerge tm{};
+    tm.buf = y;
+    tm.n_embd = n_embd;
+    tm.r0 = r0;
+    tm.rows = rows;
+    TapeStep st;
+    st.kind = kTapeTailMergeAdd;
+    st.a = (int32_t)rec_->tail_merge.size();
+    rec_->tail_merge.push_back(tm);
+    return tape_host(st, [&] { return tail_->merge_add(*this, y, n_embd, r0, rows); });
+}
+
+void Ctx::tail_kick() {
+    if (ct_) ct_kick();
+    if (tail_) tail_->kick();
+}
+
+void Ctx::tail_idle() {
+    if (ct_) ct_idle();
+    if (tail_) tail_->idle();
+}
+
+int Ctx::tail_quiesce() {
+    return tail_ ? tail_->quiesce() : RAD_OK;
+}
+
+void Ctx::tail_poll() {
+    if (ct_) ct_poll();
+    if (tail_) tail_->poll(*this);
+}
+
+TailMetrics Ctx::tail_snapshot() const {
+    return tail_ ? tail_->snapshot() : TailMetrics{};
+}
+
 int Ctx::quiesce() {
     if (stream_) RAD_TRY(rad_stream_sync(stream_));
     if (lane1_) RAD_TRY(rad_stream_sync(lane1_));
@@ -76,6 +164,7 @@ void Ctx::shutdown() {
         fatal("refusing to free a runtime context whose compute streams did not drain");
     oracle_close();
     xp_close();
+    tail_close();
     ct_close();
     row_prefetch_done();
     rowpf_worker_.reset();   /* joins the read-ahead helper, if one started */
@@ -1355,9 +1444,34 @@ bool Ctx::tapes_agree(const PassTape& a, const PassTape& b, std::string* why) {
             same = std::memcmp(&x.t[k], &y.t[k], sizeof(RadTensor)) == 0;
         if (!same) { *why = fmt("host op %zu (op %u) differs", i, (unsigned)x.h); return false; }
     }
-    if (a.xp.size() != b.xp.size()) {
-        *why = fmt("%zu prefetch calls against %zu", a.xp.size(), b.xp.size());
+    if (a.xp.size() != b.xp.size() || a.tail_post.size() != b.tail_post.size() ||
+        a.tail_merge.size() != b.tail_merge.size()) {
+        *why = fmt("%zu prefetch, %zu tail post, %zu tail merge against %zu, %zu, %zu",
+                   a.xp.size(), a.tail_post.size(), a.tail_merge.size(),
+                   b.xp.size(), b.tail_post.size(), b.tail_merge.size());
         return false;
+    }
+    for (size_t i = 0; i < a.tail_post.size(); ++i) {
+        const RadTailPost& x = a.tail_post[i];
+        const RadTailPost& y = b.tail_post[i];
+        if (x.struct_size != y.struct_size || x.layer != y.layer || x.r0 != y.r0 ||
+            x.rows != y.rows || x.top_k != y.top_k || x.n_reg != y.n_reg ||
+            x.n_embd != y.n_embd || x.a_group != y.a_group ||
+            x.wq[0] != y.wq[0] || x.wq[1] != y.wq[1] || x.wmax != y.wmax ||
+            x.sorted != y.sorted || x.eoff != y.eoff || x.aq != y.aq || x.as != y.as ||
+            x.ew != y.ew || x.inv != y.inv || x.ew_f32 != y.ew_f32 ||
+            x.gather_tail != y.gather_tail) {
+            *why = fmt("tail post %zu (layer %d) differs", i, x.layer);
+            return false;
+        }
+    }
+    for (size_t i = 0; i < a.tail_merge.size(); ++i) {
+        const TapeTailMerge& x = a.tail_merge[i];
+        const TapeTailMerge& y = b.tail_merge[i];
+        if (x.buf != y.buf || x.n_embd != y.n_embd || x.r0 != y.r0 || x.rows != y.rows) {
+            *why = fmt("tail merge %zu differs", i);
+            return false;
+        }
     }
     for (size_t i = 0; i < a.xp.size(); ++i) {
         const TapeXp& x = a.xp[i];
@@ -1506,6 +1620,38 @@ int Ctx::play_pass(PassTape& t) {
             rc = kvstage_run(this, st.a, st.b, st.kind == kTapeKvStageAfter);
             lane_ = l0;
             break;
+        case kTapeTailPost:
+            if (tail_) {
+                rc = flush_play();
+                if (rc >= 0) {
+                    lane_ = st.lane;
+                    rc = tail_->post(*this, t.tail_post[(size_t)st.a]);
+                    lane_ = l0;
+                }
+            }
+            break;
+        case kTapeTailMerge:
+            if (tail_) {
+                rc = flush_play();
+                if (rc >= 0) {
+                    const TapeTailMerge& tm = t.tail_merge[(size_t)st.a];
+                    lane_ = st.lane;
+                    rc = tail_->merge(*this, tm.buf, tm.n_embd);
+                    lane_ = l0;
+                }
+            }
+            break;
+        case kTapeTailMergeAdd:
+            if (tail_) {
+                rc = flush_play();
+                if (rc >= 0) {
+                    const TapeTailMerge& tm = t.tail_merge[(size_t)st.a];
+                    lane_ = st.lane;
+                    rc = tail_->merge_add(*this, tm.buf, tm.n_embd, tm.r0, tm.rows);
+                    lane_ = l0;
+                }
+            }
+            break;
         }
         if (rc < 0) {
             if (step_status_ >= 0) step_status_ = rc;
@@ -1628,7 +1774,7 @@ int Ctx::run_pass(const RadBatch* b) {
 
 int Ctx::run_step(const RadBatch* b) {
     if (!b) return RAD_E_INVAL;
-    if (ct_) ct_kick();
+    tail_kick();
     if (!arch_step_) {
         RAD_WARN("Ctx::run_step: no architecture step function was installed");
         return RAD_E_STATE;

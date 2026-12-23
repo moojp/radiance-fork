@@ -1137,6 +1137,24 @@ int rad_cpu_tail_on(RadCtx* c);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
 
+/* Modular off-rank expert tail ABI (additive under RAD_ABI_VERSION 52; leaves RadCpuTail frozen).
+ * Callers set `struct_size = sizeof(RadTailPost)` and query rad_tail_serves() before posting. */
+typedef struct RadTailPost {
+    uint32_t          struct_size;
+    int32_t           layer;
+    int64_t           r0, rows, top_k, n_reg, n_embd, a_group;
+    int64_t           wq[2], wmax;
+    rad_buf           sorted, eoff, aq, as;
+    rad_buf           ew, inv;
+    int32_t           ew_f32;
+    int32_t           gather_tail;
+} RadTailPost;
+int rad_tail_on(RadCtx* c);
+int rad_tail_serves(RadCtx* c, int layer, int* max_rows, int* max_slots, int* gather_merge);
+int rad_tail_post(RadCtx* c, const RadTailPost* d);
+int rad_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);
+int rad_tail_merge_add(RadCtx* c, rad_buf y, int64_t n_embd, int64_t r0, int64_t rows);
+
 /* A weight's pointer, for the rare plugin-private kernel invoked outside the op vocabulary. Waits
  * on the mover. The weight may move afterwards, so the pointer is valid only within one issue. */
 void* rad_weight_ptr(RadCtx* c, rad_weight w);
