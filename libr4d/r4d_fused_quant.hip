@@ -4348,8 +4348,19 @@ template <bool WF32, bool RES, uint32_t THR, uint32_t SUB, int WS, class CH = R4
 __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_wide_kernel(
     FqArWideKargs<WS> K_arg) {
     (void)K_arg;
-    if (CH::on) r4d_chain_wait();
     constexpr int NPEERS = WS - 1;
+    {
+        const auto Kw0 = fq_ar_wide_karg<WS>();
+        R4DArWidePeers<int4, NPEERS> wake_peers;
+#pragma unroll
+        for (int p = 0; p < NPEERS; ++p) {
+            wake_peers.scratch[p] = Kw0->peers.scratch[p];
+            wake_peers.flags[p]   = Kw0->peers.flags[p];
+            wake_peers.rank[p]    = Kw0->peers.rank[p];
+        }
+        r4d_ar_wide_link_wake<WS>(wake_peers);
+    }
+    if (CH::on) r4d_chain_wait();
     extern __shared__ uint16_t rowbuf[];
     __shared__ alignas(16) float lds[THR / kWave];
     __shared__ unsigned int s_seq, s_slot;
@@ -4395,8 +4406,8 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_had_quant_i8g_wide_kernel(
             peers.flags[p]   = Kw->peers.flags[p];
             peers.rank[p]    = Kw->peers.rank[p];
         }
-        r4d_ar_handshake<WS>(peers, Kw->my_flags, b, Kw->rank, 2u * s_seq, Kw->drain, Kw->acq,
-                             Kw->pub);
+        r4d_ar_handshake_lds<WS>(peers, Kw->my_flags, b, Kw->rank, 2u * s_seq, Kw->drain, Kw->acq,
+                                 Kw->pub);
         r4d_ar_link_landed(Kw->gate, (tid == 0u) ? s_gate_word : 0LL, Kw->gate_ctr,
                            (unsigned int)nb, tid);
     }

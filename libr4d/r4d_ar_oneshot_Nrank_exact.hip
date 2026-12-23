@@ -51,8 +51,9 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
     unsigned int* __restrict__ seq_ctrs, int n16, int slot_stride16, int rank,
     int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
-  if (CH::on) r4d_chain_wait();
   constexpr int NPEERS = WS - 1;
+  r4d_ar_wide_link_wake<WS>(peers);
+  if (CH::on) r4d_chain_wait();
   // The reduce holds WS source words live per output word, so the 2x unroll spills at ws=8.
   constexpr int RU = (WS <= 4) ? 2 : 1;
 
@@ -94,7 +95,7 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
   // full step 2s), so one flag/seq/scratch set serves a mixed kernel stream. Each AR writes only
   // its (parity, source) slot, the handshake keeps any rank at most one AR ahead, and the caller
   // sizes the stride for the largest family in the mix, so neighbouring ARs never overlap.
-  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
   // Every peer's push for this launch has landed and my own retired behind its flag store, so
   // the link is free for the reduce: the last block here ends the engine's hold (r4d_ar_seq.h).
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
@@ -138,6 +139,7 @@ __global__ void r4d_ar_hc_write_wide_kernel(
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
+  r4d_ar_wide_link_wake<WS>(peers);
   if (CH::on) r4d_chain_wait();
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
@@ -172,7 +174,7 @@ __global__ void r4d_ar_hc_write_wide_kernel(
     }
   }
 
-  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
   // The two-rank fused write's release, at width: the reduce and the hc write behind it are
   // local VRAM traffic, so the last block here ends the engine's hold (r4d_ar_seq.h).
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
@@ -215,6 +217,7 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     R4dArGather G, const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
+  r4d_ar_wide_link_wake<WS>(peers);
   if (CH::on) r4d_chain_wait();
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
@@ -271,7 +274,7 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
     for (int p = 0; p < NPEERS; ++p) ps[p][k] = out;
   }
 
-  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
   // As in the kernel this is the gather form of: from the handshake on, the reduce and the
   // write are local, so the last block here ends the engine's hold (r4d_ar_seq.h).
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
@@ -311,56 +314,7 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
 // and either form may follow the other on one instance, or run on another rank against it.
 // P2P instances only: the entry keeps the host mailbox on the plain kernels.
 
-// The wake word of a wide instance: the first word of the line behind the flags and the check
-// words (r4d_ar_entry.hip sizes every flags allocation with it). Nothing reads it; the store
-// only puts traffic on the path to each peer ahead of the push. One lane, three relaxed stores.
-template <int WS, typename S, int NPEERS>
-__device__ __forceinline__ void r4d_ar_wide_link_wake(const R4DArWidePeers<S, NPEERS>& peers) {
-  if (threadIdx.x != 0) return;
-#pragma unroll
-  for (int p = 0; p < NPEERS; ++p)
-    __hip_atomic_store(&peers.flags[p][(size_t)(WS + 2) * R4D_AR_WIDE_MAX_BLOCKS], blockIdx.x,
-                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-}
-
-// r4d_ar_handshake with LDS-only barriers. The plain handshake's first __syncthreads is what makes
-// every wave's pushes complete before the first thread's flag release; here each wave waits for
-// its own stores (s_wait_storecnt 0, or the full system fence at drain 1) and the barrier orders
-// LDS only, so it does not wait on the counters' atomics or drop the vector caches. The publish,
-// the poll and the acquire behind it are the plain handshake's.
-template <int WS, typename S, int NPEERS>
-__device__ __forceinline__ void r4d_ar_handshake_lds(const R4DArWidePeers<S, NPEERS>& peers,
-                                                     unsigned int* __restrict__ my_flags, int b,
-                                                     int rank, unsigned int val, int drain,
-                                                     int acq, int pub) {
-  if (drain == 1) __threadfence_system();
-  else asm volatile("s_wait_storecnt 0x0" ::: "memory");
-  r4d_lds_barrier();
-  const int tid = threadIdx.x;
-  if (tid == 0) {
-    if (drain == 2) __threadfence_system();
-    if (pub) {
-      __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
-#pragma unroll
-      for (int p = 0; p < NPEERS; ++p)
-        r4d_ar_store_sys_rlx(&peers.flags[p][(size_t)b * WS + rank], val);
-    } else {
-#pragma unroll
-      for (int p = 0; p < NPEERS; ++p)
-        r4d_ar_store_sys_rel(&peers.flags[p][(size_t)b * WS + rank], val);
-    }
-  }
-  if (tid < NPEERS) {
-    const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
-    unsigned long long z = 0;
-    while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
-      __builtin_amdgcn_s_sleep(2);
-      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
-    }
-  }
-  r4d_lds_barrier();
-  r4d_ar_acquire(acq);
-}
+// r4d_ar_wide_link_wake and r4d_ar_handshake_lds live in r4d_ar_wide.h (shared across wide kernels).
 
 // ar_vsum over words already in registers: own[] in rank order, the same fp32 adds from zero in
 // ascending rank and the same single rounding, so the stored word is ar_vsum's bit for bit.
@@ -968,6 +922,7 @@ __global__ void r4d_ar_wres_write_wide_kernel(
     int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
+  r4d_ar_wide_link_wake<WS>(peers);
   if (CH::on) r4d_chain_wait();
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
@@ -1005,7 +960,7 @@ __global__ void r4d_ar_wres_write_wide_kernel(
     r4d_ar_wres_pre_load(s_buf, row, i0, n, ns, sld, pre);
   }
 
-  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_ar_handshake_lds<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
   r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
 
   const int4* src[WS];
