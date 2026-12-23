@@ -1464,8 +1464,14 @@ int Fleet::trim_quiet_queues(Model& m, const std::vector<int>& cards, int keep, 
     return n;
 }
 
+static std::map<int, int64_t> parked_need_bytes(const Engine* e, bool live = false) {
+    if (!e) return {};
+    std::map<int, int64_t> out = dev_page_out_bytes(e->owner(), live);
+    for (const auto& [c, b] : e->parked_ar_bytes()) out[c] += b;
+    return out;
+}
 void Fleet::refresh_out(Model& m) {
-    std::map<int, int64_t> out = m.engine ? dev_page_out_bytes(m.engine->owner()) : std::map<int, int64_t>{};
+    std::map<int, int64_t> out = parked_need_bytes(m.engine.get());
     std::lock_guard<std::mutex> lk(mu_);
     m.out = out;
 }
@@ -2949,13 +2955,13 @@ void Fleet::restore_op(Model& m) {
     in_flight.emplace(loads_in_flight_);
     settle_flex();
     join_spill(m);
-    std::map<int, int64_t> need = dev_page_out_bytes(m.engine->owner());
+    std::map<int, int64_t> need = parked_need_bytes(m.engine.get());
     /* A one-step model (§7.5) whose cards lack the room for all of it right now serves at once,
      * its weights parked in host memory read in place, rather than wait for room or move another
      * model for it: each of its requests reads them over the link once, as the restore would. */
     bool in_place = false;
     if (m.engine->one_step() && m.entry.park.restore == ParkSpec::Restore::Auto) {
-        const std::map<int, int64_t> part = dev_page_out_bytes(m.engine->owner(), true);
+        const std::map<int, int64_t> part = parked_need_bytes(m.engine.get(), true);
         in_place = part != need && !fits_free(need);
         if (in_place) need = part;
     }
@@ -3007,7 +3013,7 @@ void Fleet::restore_op(Model& m) {
             /* A yielding park may launch a background disk-tier spill thread; join it before
              * continuing so it can never outlive the unpark below. */
             join_spill(m);
-            need = dev_page_out_bytes(m.engine->owner(), in_place);
+            need = parked_need_bytes(m.engine.get(), in_place);
         }
         room.unlock();
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -3683,6 +3689,7 @@ bool Fleet::room_beside_busy(Model& m, const std::vector<CardRoom>* cached_rooms
     bool parked = false;
     int parked_owner = -1;
     std::vector<int> parked_cards;
+    std::map<int, int64_t> parked_ar;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if ((m.engine && !m.parked) || m.op.load() != kIdle) return false;
@@ -3692,6 +3699,7 @@ bool Fleet::room_beside_busy(Model& m, const std::vector<CardRoom>* cached_rooms
             parked = true;
             parked_owner = m.engine->owner();
             parked_cards = m.cards;
+            parked_ar = m.engine->parked_ar_bytes();
         }
     }
     const int tp = std::max(m.entry.cfg.tp, 1);
@@ -3712,8 +3720,9 @@ bool Fleet::room_beside_busy(Model& m, const std::vector<CardRoom>* cached_rooms
     const std::vector<CardRoom> owned = cached_rooms ? std::vector<CardRoom>() : rooms();
     const std::vector<CardRoom>& all = cached_rooms ? *cached_rooms : owned;
     if (parked && parked_owner >= 0 && !parked_cards.empty()) {
-        const std::map<int, int64_t> need = dev_page_out_bytes(
+        std::map<int, int64_t> need = dev_page_out_bytes(
             parked_owner, m.entry.park.restore == ParkSpec::Restore::Live);
+        for (const auto& [c, b] : parked_ar) need[c] += b;
         int64_t need_per_card = 0;
         for (const auto& [c, bytes] : need) need_per_card = std::max(need_per_card, bytes);
         RoomPlan plan;

@@ -391,6 +391,26 @@ void Engine::wake_hold() {
     hold_cv_.notify_all();
 }
 
+bool Engine::ar_park_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_AR_PARK");
+        if (!e || !*e) return true;
+        return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0 &&
+               std::strcmp(e, "false") != 0;
+    }();
+    return on;
+}
+
+std::map<int, int64_t> Engine::parked_ar_bytes() const {
+    std::map<int, int64_t> out;
+    if (!ar_parked_bytes_fn_ || slot_base_ < 0) return out;
+    for (int d : sorted_unique_cards(rank_devices())) {
+        const long long b = ar_parked_bytes_fn_(slot_base_, d);
+        if (b > 0) out[d] = b;
+    }
+    return out;
+}
+
 int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::string* why) {
     using clk = std::chrono::steady_clock;
     const auto secs = [](clk::time_point a, clk::time_point b) {
@@ -558,6 +578,20 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         hold_release();
         reattach();
         return rc;
+    }
+    if (ar_park_fn_ && slot_base_ >= 0 && ar_park_enabled()) {
+        /* Recorded pass tapes bake raw AR scratch pointers into AQL argument blocks, so drop
+         * them before freeing the scratch; they re-record with the restored pointers after unpark. */
+        for (auto& rk : ranks_)
+            if (rk) rk->ctx.drop_tapes();
+        long long freed = 0;
+        {
+            TpCardPause pause(rank_devices());
+            freed = ar_park_fn_(slot_base_);
+        }
+        if (freed > 0)
+            RAD_INFO("model %s: parked all-reduce scratch (%s freed)",
+                     name.c_str(), humanb(freed).c_str());
     }
     parked_.store(true, std::memory_order_release);
     return RAD_OK;
@@ -1000,6 +1034,40 @@ int Engine::unpark_live(std::string* why, int64_t* left) {
 int Engine::unpark_with(std::string* why, int64_t* left) {
     if (!parked_.load()) return RAD_OK;
     EngineScope es(owner_, cfg_.served_model_name.c_str());
+    /* Restore parked all-reduce scratch before paging pools back in, releasing only enough VMem
+     * spares on each affected card to satisfy hipExtMallocWithFlags / hipMalloc. */
+    bool ar_restored = false;
+    if (ar_restore_fn_ && ar_parked_bytes_fn_ && slot_base_ >= 0) {
+        const std::vector<int> devs = sorted_unique_cards(rank_devices());
+        bool need_restore = false;
+        int64_t max_trimmed = 0;
+        for (int d : devs) {
+            const long long need = ar_parked_bytes_fn_(slot_base_, d);
+            if (need > 0) {
+                const int64_t g = dev_vmem_trim_bytes(d, need + (128LL << 20));
+                if (g > max_trimmed) max_trimmed = g;
+                need_restore = true;
+            }
+        }
+        if (max_trimmed > 0) {
+            /* Spares released to the ROCm driver are wiped asynchronously (~11 ms/GiB); wait for
+             * the wiped pages to become allocatable before hipExtMallocWithFlags runs. */
+            const int64_t wait_ms = std::clamp<int64_t>((max_trimmed >> 30) * 20 + 25, 25, 250);
+            std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
+        }
+        if (need_restore) {
+            int arc = RAD_OK;
+            {
+                TpCardPause pause(devs);
+                arc = ar_restore_fn_(slot_base_);
+            }
+            if (arc < 0) {
+                *why = "restoring all-reduce scratch failed";
+                return arc;
+            }
+            ar_restored = true;
+        }
+    }
     /* The snapshot store is pinned again beside the page-in (q27's 4 GiB takes 0.2-0.3 s), not
      * before it: neither waits on the other, and the step loop stays at rest until both are done.
      * On a failure of either the fleet unloads the model, so the order of the two is free. */
@@ -1015,10 +1083,18 @@ int Engine::unpark_with(std::string* why, int64_t* left) {
     if (pin.joinable()) pin.join();
     if (prc < 0) {
         *why = std::string("paging in failed: ") + rad_dev_last_error();
+        if (ar_restored && ar_park_fn_) {
+            TpCardPause pause(rank_devices());
+            (void)ar_park_fn_(slot_base_);
+        }
         return prc;
     }
     if (pin_rc < 0) {
         *why = pin_why;
+        if (ar_restored && ar_park_fn_) {
+            TpCardPause pause(rank_devices());
+            (void)ar_park_fn_(slot_base_);
+        }
         return pin_rc;
     }
     parked_.store(false, std::memory_order_release);

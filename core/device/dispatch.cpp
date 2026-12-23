@@ -607,6 +607,10 @@ int64_t dev_vmem_trim(int device) {
     return dev()->vmem_trim ? dev()->vmem_trim(device) : 0;
 }
 
+int64_t dev_vmem_trim_bytes(int device, int64_t want) {
+    return dev()->vmem_trim_bytes ? dev()->vmem_trim_bytes(device, want) : 0;
+}
+
 void dev_stream_counts(int device, int* open, int* idle) {
     if (open) *open = 0;
     if (idle) *idle = 0;

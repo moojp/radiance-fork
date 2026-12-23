@@ -1145,6 +1145,11 @@ void Ctx::tape_cut() {
     rec_mark_ = m;
 }
 
+void Ctx::drop_tapes() {
+    for (PassTape& t : tapes_) tape_drop(t);
+    tapes_.clear();
+}
+
 void Ctx::tape_drop(PassTape& t) {
     if (t.dev) tape_destroy(t.dev);
     t.dev = nullptr;

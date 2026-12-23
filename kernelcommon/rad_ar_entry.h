@@ -182,6 +182,11 @@ struct ArInst {
     int  rank = 0, world = 0;
 #if RAD_AR_EXTENDED
     long long group = 0;      /* the tensor-parallel group it rendezvoused in (rv_for) */
+    int       dev = -1;       /* HIP device ordinal owning my_scratch/locpack/my_stage */
+    int       parked = 0;     /* 1 while my_scratch/locpack/my_stage are freed by ar_park */
+    long      scratch_bytes = 0; /* VRAM bytes of my_scratch (0 when host-backed) */
+    long      locpack_bytes = 0; /* VRAM bytes of locpack (0 for fp32) */
+    long      stage_bytes = 0;   /* VRAM bytes of my_stage (2-rank host-mailbox only) */
 #endif
     long my_scratch = 0, my_flags = 0, my_seq = 0, locpack = 0;
 #if RAD_AR_EXTENDED
@@ -628,6 +633,16 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * device-resident so a captured graph replays. */
     const int  nslots     = (world == 2) ? 2 : 2 * world;
     const long flag_words = (long)maxb * ((world == 2) ? 1 : world);
+    const long sc_bytes   = host ? 0L : (long)nslots * in->slot_bytes;
+    const long lp_bytes   = in->dtype != 2
+                                ? in->slot_bytes / 2 + in->slot_bytes / kLocpackScaleDiv + 4096
+                                : 0L;
+#if RAD_AR_EXTENDED
+    const long stg_bytes  = (host && world == 2) ? (long)nslots * in->slot_bytes : 0L;
+    in->scratch_bytes = sc_bytes;
+    in->locpack_bytes = lp_bytes;
+    in->stage_bytes   = stg_bytes;
+#endif
 
     long sc = 0, fl = 0, sq = 0, lp = 0;
     int  dev = 0;
@@ -650,15 +665,18 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * reads them, and coarse-grained: only this rank's kernels touch them, with device- and
      * agent-scope atomics, which then complete in L2 rather than past it -- the first returning
      * atomic of every launch (r4d_ar_seq_take) is on the push's path. */
+    if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
+#if RAD_AR_EXTENDED
+    in->dev = dev;
+#endif
     RAD_AR_TRY("ar_ipc_alloc",
-        if (hipGetDevice(&dev) != hipSuccess) return RAD_E_DEVICE;
         if (host) {
             sc = RAD_AR_FN(ar_host_alloc)((long)nslots * in->slot_bytes);
             in->my_scratch = sc;
             fl = RAD_AR_FN(ar_host_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes);
             in->my_flags = fl;
         } else {
-            sc = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 1, nullptr, nullptr);
+            sc = RAD_AR_FN(ar_ipc_alloc)(sc_bytes, 1, nullptr, nullptr);
             in->my_scratch = sc;
             fl = RAD_AR_FN(ar_ipc_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes, 1, nullptr, nullptr);
             in->my_flags = fl;
@@ -675,7 +693,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     long stg = 0;
     if (host && world == 2) {
         RAD_AR_TRY("ar_ipc_alloc(stage)",
-            stg = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 0, nullptr, nullptr);
+            stg = RAD_AR_FN(ar_ipc_alloc)(stg_bytes, 0, nullptr, nullptr);
             in->my_stage = stg);
     }
 
@@ -687,8 +705,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
      * (enough for any row of 512 or more) plus a page. ar_rmsnorm_quant checks the fit. */
     if (in->dtype != 2) {
         RAD_AR_TRY("ar_ipc_alloc(locpack)",
-            lp = RAD_AR_FN(ar_ipc_alloc)(in->slot_bytes / 2 + in->slot_bytes / kLocpackScaleDiv + 4096, 0,
-                                  nullptr, nullptr);
+            lp = RAD_AR_FN(ar_ipc_alloc)(lp_bytes, 0, nullptr, nullptr);
             in->locpack = lp);
     }
 
@@ -708,11 +725,8 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
                  "[" RAD_AR_TAG "] ar instance: world=%d dtype=%d host=%d bound_elems=%lld slot_MiB=%.2f "
                  "device_MiB=%.2f whole=%d row=%d model=%d\n",
                  world, dtype_code, host, max_numel, in->slot_bytes / 1048576.0,
-                 ((host ? 0L : (long)nslots * in->slot_bytes + (flag_words + 2L * maxb) * 4L +
-                                    kWakeBytes) +
-                  kSeqWords(maxb) * 4L +
-                  (in->dtype != 2 ? in->slot_bytes / 2 + in->slot_bytes / 16 + 4096 : 0L) +
-                  (stg ? (long)nslots * in->slot_bytes : 0L)) /
+                 ((host ? 0L : sc_bytes + (flag_words + 2L * maxb) * 4L + kWakeBytes) +
+                  kSeqWords(maxb) * 4L + lp_bytes + (stg ? stg_bytes : 0L)) /
                      1048576.0, whole, row_window, model_window);
     in->gate_ctr   = sq + 2L * maxb * 4;   /* the word after the sequence counters (r4d_ar_seq.h) */
 #else
@@ -821,6 +835,8 @@ void free_allocs(ArInst* in) {
  * part of the key: what an instance is made of follows from `whole` alone, and splitting the cache by
  * how it came to be would hand two models that agree on `whole` two copies of one buffer. They are
  * carried to build() so the census line can say which gate kept a whole-message slot. */
+/* acquire() / acquire_at_least() only run during bringup (and each live engine holds a distinct
+ * tp_group), so they can never hand out a parked instance. */
 int acquire(const CacheKey& k, ArInst** out, int row_window = 0, int model_window = 0) {
     {
         std::lock_guard<std::mutex> lk(g_cache_mu);
@@ -3594,6 +3610,172 @@ int RAD_AR_FN(ar_traffic_rank)(int rank, long long* to, int cap, long long* rout
     }
     if (uncounted) *uncounted = g_ar_uncounted[rank].load(std::memory_order_relaxed);
     return kTrRoutes;
+}
+
+/* Parked all-reduce VRAM reclamation: free my_scratch (non-host only), locpack, and my_stage
+ * for every active instance of `group`, keeping the tiny flags/seq/gate_ctr allocations so
+ * handshake and sequence state survive across park/unpark. Idempotent when already parked. */
+extern "C" __attribute__((visibility("default")))
+long long RAD_AR_FN(ar_park)(long long group) {
+    std::lock_guard<std::mutex> lk(g_cache_mu);
+    int prev_dev = -1;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess && prev_dev >= 0);
+    long long freed = 0;
+    for (CacheSlot& s : g_cache) {
+        if (s.key.group != group || !s.in || s.in->parked) continue;
+        ArInst* in = s.in;
+        if (!in->scratch_bytes && !in->locpack_bytes && !in->stage_bytes &&
+            (in->host || !in->my_scratch) && !in->locpack && !in->my_stage)
+            continue;
+        if (in->dev >= 0) (void)hipSetDevice(in->dev);
+        if (!in->host && in->my_scratch) {
+            RAD_AR_FN(ar_ipc_free)(in->my_scratch);
+            in->my_scratch = 0;
+            freed += in->scratch_bytes;
+        }
+        if (in->locpack) {
+            RAD_AR_FN(ar_ipc_free)(in->locpack);
+            in->locpack = 0;
+            freed += in->locpack_bytes;
+        }
+        if (in->my_stage) {
+            RAD_AR_FN(ar_ipc_free)(in->my_stage);
+            in->my_stage = 0;
+            freed += in->stage_bytes;
+        }
+        if (!in->host) {
+            for (int j = 0; j < RAD_AR_SYM(MAX_PEERS); ++j) in->peer_scratch[j] = 0;
+        }
+        in->parked = 1;
+    }
+    if (have_prev) (void)hipSetDevice(prev_dev);
+    return freed;
+}
+
+extern "C" __attribute__((visibility("default")))
+long long RAD_AR_FN(ar_parked_bytes)(long long group, int dev) {
+    std::lock_guard<std::mutex> lk(g_cache_mu);
+    long long total = 0;
+    for (const CacheSlot& s : g_cache) {
+        if (s.key.group == group && s.in && s.in->parked && (dev < 0 || s.in->dev == dev))
+            total += (long long)s.in->scratch_bytes + s.in->locpack_bytes + s.in->stage_bytes;
+    }
+    return total;
+}
+
+extern "C" __attribute__((visibility("default")))
+int RAD_AR_FN(ar_restore)(long long group) {
+    std::lock_guard<std::mutex> lk(g_cache_mu);
+    std::vector<CacheSlot*> slots;
+    for (CacheSlot& s : g_cache) {
+        if (s.key.group == group && s.in && s.in->parked) slots.push_back(&s);
+    }
+    if (slots.empty()) return RAD_OK;
+
+    int prev_dev = -1;
+    const bool have_prev = (hipGetDevice(&prev_dev) == hipSuccess && prev_dev >= 0);
+    auto restore_dev = [&] {
+        if (have_prev) (void)hipSetDevice(prev_dev);
+    };
+    auto rollback = [&] {
+        for (CacheSlot* s : slots) {
+            ArInst* in = s->in;
+            if (in->dev >= 0) (void)hipSetDevice(in->dev);
+            if (!in->host && in->my_scratch) {
+                RAD_AR_FN(ar_ipc_free)(in->my_scratch);
+                in->my_scratch = 0;
+            }
+            if (in->locpack) {
+                RAD_AR_FN(ar_ipc_free)(in->locpack);
+                in->locpack = 0;
+            }
+            if (in->my_stage) {
+                RAD_AR_FN(ar_ipc_free)(in->my_stage);
+                in->my_stage = 0;
+            }
+            if (!in->host) {
+                for (int j = 0; j < RAD_AR_SYM(MAX_PEERS); ++j) in->peer_scratch[j] = 0;
+            }
+            in->parked = 1;
+        }
+        restore_dev();
+    };
+
+    /* Pass 1: re-allocate this rank's VRAM buffers on each instance's owning device. */
+    int rc = RAD_OK;
+    for (CacheSlot* s : slots) {
+        ArInst* in = s->in;
+        if (in->dev < 0 || hipSetDevice(in->dev) != hipSuccess) {
+            rc = RAD_E_DEVICE;
+            break;
+        }
+        try {
+            if (!in->host && in->scratch_bytes > 0)
+                in->my_scratch = RAD_AR_FN(ar_ipc_alloc)(in->scratch_bytes, 1, nullptr, nullptr);
+            if (in->locpack_bytes > 0)
+                in->locpack = RAD_AR_FN(ar_ipc_alloc)(in->locpack_bytes, 0, nullptr, nullptr);
+            if (in->stage_bytes > 0)
+                in->my_stage = RAD_AR_FN(ar_ipc_alloc)(in->stage_bytes, 0, nullptr, nullptr);
+        } catch (const std::bad_alloc&) {
+            rc = rad_ar_caught("ar_restore", "out of memory", RAD_E_NOMEM);
+            break;
+        } catch (const std::exception& e_) {
+            const char* msg = e_.what();
+            const bool oom = msg && (std::strstr(msg, "out of memory") ||
+                                     std::strstr(msg, "OutOfMemory"));
+            rc = rad_ar_caught("ar_restore", msg, oom ? RAD_E_NOMEM : RAD_E_DEVICE);
+            break;
+        } catch (...) {
+            rc = rad_ar_caught("ar_restore", "unknown exception", RAD_E_DEVICE);
+            break;
+        }
+    }
+    if (rc != RAD_OK) {
+        rollback();
+        return rc;
+    }
+
+    /* Pass 2: rebuild peer_scratch[] for every non-host instance in ascending rank order. */
+    for (CacheSlot* s : slots) {
+        ArInst* in = s->in;
+        if (in->host) continue;
+        if (in->scratch_bytes > 0 && !in->my_scratch) {
+            rollback();
+            return RAD_E_STATE;
+        }
+        int j = 0;
+        for (int r = 0; r < in->world; ++r) {
+            if (r == in->rank) continue;
+            long peer_sc = 0;
+            bool found = false;
+            for (CacheSlot* p : slots) {
+                if (p->key.world == s->key.world &&
+                    p->key.dtype == s->key.dtype &&
+                    p->key.numel == s->key.numel &&
+                    p->key.host  == s->key.host  &&
+                    p->key.whole == s->key.whole &&
+                    p->key.rank  == r &&
+                    p->in) {
+                    peer_sc = p->in->my_scratch;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found || !peer_sc) {
+                rollback();
+                return RAD_E_STATE;
+            }
+            in->peer_scratch[j++] = peer_sc;
+        }
+        if (j != in->world - 1) {
+            rollback();
+            return RAD_E_STATE;
+        }
+    }
+
+    for (CacheSlot* s : slots) s->in->parked = 0;
+    restore_dev();
+    return RAD_OK;
 }
 
 /* Whether an init is one of the windowed ones - the row's half of the two gates. */

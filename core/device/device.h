@@ -479,6 +479,8 @@ struct DeviceBackend {
     bool    (*trim_idle)(int device);
     /* Like vram_used, but only this process's allocations. Null without a process counter. */
     int     (*process_vram)(int device, int64_t* out);
+    /* ---- see dev_vmem_trim_bytes. Null on a backend that keeps no spares. */
+    int64_t (*vmem_trim_bytes)(int device, int64_t want);
 };
 
 
@@ -829,6 +831,9 @@ private:
  * bytes; its pages come free as the driver wipes them (~95 GB/s). For a caller about to allocate
  * outside the elastic calls, or done with the swap that would have reused it. */
 int64_t dev_vmem_trim(int device);
+/* Like dev_vmem_trim, but gives back only enough smallest spares to reach `want` bytes on card
+ * `device` (-1: every card). */
+int64_t dev_vmem_trim_bytes(int device, int64_t want);
 /* The hardware queues card `device` has open, and how many of them are kept for its next streams
  * (0 and 0 on a backend that keeps none). */
 void    dev_stream_counts(int device, int* open, int* idle);

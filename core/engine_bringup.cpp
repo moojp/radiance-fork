@@ -1230,6 +1230,22 @@ int Engine::load_plugins() {
         void* f = pl.handle ? dlsym(pl.handle, "r4d_ar_traffic_rank") : nullptr;
         if (f) { Ctx::set_traffic_source(reinterpret_cast<Ctx::TrafficFn>(f)); break; }
     }
+    /* Parked all-reduce scratch reclamation hooks (optional; all three required). */
+    ar_park_fn_ = nullptr;
+    ar_parked_bytes_fn_ = nullptr;
+    ar_restore_fn_ = nullptr;
+    for (const Plugin& pl : reg_->plugins()) {
+        if (!pl.handle) continue;
+        void* fp = dlsym(pl.handle, "r4d_ar_park");
+        void* fb = dlsym(pl.handle, "r4d_ar_parked_bytes");
+        void* fr = dlsym(pl.handle, "r4d_ar_restore");
+        if (fp && fb && fr) {
+            ar_park_fn_         = reinterpret_cast<long long (*)(long long)>(fp);
+            ar_parked_bytes_fn_ = reinterpret_cast<long long (*)(long long, int)>(fb);
+            ar_restore_fn_      = reinterpret_cast<int (*)(long long)>(fr);
+            break;
+        }
+    }
     const Plugin* ap = reg_->plugin(plugins_.arch_plugin);
     arch_step_ = ap ? ap->arch_step : nullptr;
     arch_pass_key_ = ap ? ap->arch_pass_key : nullptr;

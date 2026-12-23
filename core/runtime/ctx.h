@@ -252,6 +252,9 @@ public:
     void shutdown();
     /* Both compute lanes must finish before their operands may be reassigned. */
     int quiesce();
+    /* Drops all recorded pass tapes (e.g. before parking all-reduce scratch, whose device
+     * pointers are baked into recorded argument blocks). Caller must ensure no step runs. */
+    void drop_tapes();
 
     /* ---------------------------------------------------------- the hot path */
     int issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n);

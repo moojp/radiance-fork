@@ -198,6 +198,8 @@ public:
     /* The engine's owner id for the device layer (engine_owner): every thread it starts files its
      * allocations under it. */
     int  owner() const { return owner_; }
+    /* Device bytes of parked all-reduce scratch per card (0 when none are parked). */
+    std::map<int, int64_t> parked_ar_bytes() const;
 
     /* ---- flex (docs/MULTIMODEL.md §6). What the cache and the expert slab hold on each card
      * beyond the claim, and giving it back: the step loop recalls the slab's loan first, then
@@ -795,6 +797,10 @@ private:
     VramBroker*                   broker_ = nullptr;
     std::unique_lock<std::mutex>* bringup_lk_ = nullptr;   /* start()'s, while it runs */
     const int                     owner_;
+    long long (*ar_park_fn_)(long long) = nullptr;
+    long long (*ar_parked_bytes_fn_)(long long, int) = nullptr;
+    int       (*ar_restore_fn_)(long long) = nullptr;
+    static bool                   ar_park_enabled();
     std::atomic<bool>             parked_{false};
     /* The step loop's rest for a park: the fleet sets hold_req_, the loop answers with hold_ack_
      * once it is idle with nothing in flight and waits there until hold_req_ clears. */

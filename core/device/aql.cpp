@@ -4903,6 +4903,34 @@ int64_t release_spares(int ord) {
     return n;
 }
 
+/* Gives back enough of card `ord`'s spares (smallest first) to reach `want` bytes; returns the
+ * bytes released while leaving the remaining spares pooled for a following page-in. */
+int64_t release_spares_bytes(int ord, int64_t want) {
+    if (want <= 0) return 0;
+    std::vector<Spare> drop;
+    {
+        std::lock_guard<std::mutex> lk(g_spare_mu);
+        auto& s = g_spares[ord];
+        std::sort(s.begin(), s.end(),
+                  [](const Spare& a, const Spare& b) { return a.bytes < b.bytes; });
+        int64_t got = 0;
+        size_t take = 0;
+        while (take < s.size() && got < want) {
+            got += s[take].bytes;
+            ++take;
+        }
+        drop.assign(s.begin(), s.begin() + (ptrdiff_t)take);
+        s.erase(s.begin(), s.begin() + (ptrdiff_t)take);
+        g_spare_bytes[ord].fetch_sub(got, std::memory_order_relaxed);
+    }
+    int64_t n = 0;
+    for (const Spare& sp : drop) {
+        (void)hsa_amd_vmem_handle_release(sp.h);
+        n += sp.bytes;
+    }
+    return n;
+}
+
 /* A device-memory handle of `bytes` on card `ord`. A refusal is retried for up to two seconds,
  * with the card's spares given back first: memory given back is counted free by the driver's
  * figure at once, but its pages come free only as the wipe reaches them. */
@@ -5458,6 +5486,17 @@ bool a_trim_idle(int ord) {
     RAD_INFO("device: card %d idle, closed %d queue(s), released %s of cached mappings",
              ord, open, humanb(bytes).c_str());
     return true;
+}
+
+/* Like a_vmem_trim, releasing only enough spares (smallest first) to free `want` bytes on card
+ * `ord` (or every card for -1). */
+int64_t a_vmem_trim_bytes(int ord, int64_t want) {
+    tape_reap();
+    if (want <= 0) return 0;
+    int64_t n = 0;
+    for (int d = 0; d < kMaxDevices; ++d)
+        if (ord < 0 || ord == d) n += release_spares_bytes(d, want);
+    return n;
 }
 
 /* The runtime's figures, with the spares counted as free: they are this process's to map again,
@@ -6184,6 +6223,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_hip_integrated = hip->integrated;
         g_aql.props = a_props;
         g_aql.vmem_trim = a_vmem_trim;
+        g_aql.vmem_trim_bytes = a_vmem_trim_bytes;
         g_aql.stream_counts = a_stream_counts;
         g_aql.stream_trim = a_stream_trim;
         g_aql.trim_idle = a_trim_idle;
