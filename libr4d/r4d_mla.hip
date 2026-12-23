@@ -417,6 +417,18 @@ int paged_body(const RadArgs* a, RadStream stream) {
  * sequence among the rows, masked to those rows, and a row's math is its own sequence's chunks
  * in order, never what its neighbours chose. WIDE takes the cache row as nine 16-byte loads a
  * token, else the element loop serves the same tile. */
+/* Wave-local LDS fence for wave-0 score -> softmax handoff. */
+__device__ __forceinline__ void wave_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+#endif
+}
+
 template <bool WIDE>
 __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
                                                          const uint16_t* qrot,
@@ -426,7 +438,8 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
                                                          PagedMeta m) {
     __shared__ __align__(16) uint16_t query[16 * 520], rope[16 * 72], keys[16 * 584],
         prob_hi[16 * 24], prob_lo[16 * 24];
-    __shared__ float score[16 * 16], maximum[16], denominator[16], alpha[16];
+    __shared__ __align__(32) float qk_part[4][32 * 8];
+    __shared__ float score[16 * 17], maximum[16], denominator[16], alpha[16];
     __shared__ int live[16], seq_of[16], pass_seq[16], passes;
     __shared__ long source[16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -459,7 +472,7 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
     v8f value[8];
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) value[nt] = (v8f){ 0 };
-    __syncthreads();
+    lds_barrier();
     if (!tid) {
         passes = 0;
         for (int r = 0; r < 16; ++r) {
@@ -469,7 +482,7 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
             if (!seen) pass_seq[passes++] = seq_of[r];
         }
     }
-    __syncthreads();
+    lds_barrier();
     for (int p = 0; p < passes; ++p) {
         const int s = pass_seq[p];
         int span = 0;
@@ -487,7 +500,7 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
                                   ? (long)page * m.kp + (token % m.bs) * m.kt
                                   : -1;
             }
-            __syncthreads();
+            lds_barrier();
             /* Unconditional loads (an absent row reads row 0 and is zeroed after) so all nine
              * are in flight before the first wait. */
             if constexpr (WIDE) {
@@ -510,65 +523,65 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
                     keys[token * 584 + col] = source[token] >= 0 ? *(kv + source[token] + col) : 0;
                 }
             }
-            __syncthreads();
-            if (!wave) {
+            lds_barrier();
+            {
+                /* All 4 waves split K = 512 + 64 evenly: 8 latent WMMAs + 1 rotary WMMA each. */
                 v8f dot = { 0 };
+                const int d0 = wave * 128;
 #pragma unroll
-                for (int d = 0; d < 512; d += 16)
-                    dot = mma(frag(query, 520, 0, d, lane), frag(keys, 584, 0, d, lane), dot);
+                for (int d = 0; d < 128; d += 16)
+                    dot = mma(frag(query, 520, 0, d0 + d, lane), frag(keys, 584, 0, d0 + d, lane),
+                              dot);
+                const int rd = wave * 16;
+                dot = mma(frag(rope, 72, 0, rd, lane), frag(keys, 584, 0, 512 + rd, lane), dot);
+                *(v8f*)&qk_part[wave][lane * 8] = dot;
+            }
+            lds_barrier();
+            if (!wave) {
+                v8f dot = *(const v8f*)&qk_part[0][lane * 8];
 #pragma unroll
-                for (int d = 0; d < 64; d += 16)
-                    dot = mma(frag(rope, 72, 0, d, lane), frag(keys, 584, 0, 512 + d, lane), dot);
+                for (int k = 1; k < 4; ++k) dot += *(const v8f*)&qk_part[k][lane * 8];
+                const int col = lane & 15;
+                const bool src_ok = source[col] >= 0;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    const int row = (lane >> 4) * 8 + j, col = lane & 15;
-                    const bool visible = source[col] >= 0 && seq_of[row] == s &&
-                                         base + col < live[row];
-                    score[row * 16 + col] = visible ? dot[j] * m.scale : -INFINITY;
+                    const int row = (lane >> 4) * 8 + j;
+                    const bool visible = src_ok && seq_of[row] == s && base + col < live[row];
+                    score[row * 17 + col] = visible ? dot[j] * m.scale : -INFINITY;
+                }
+                wave_lds_barrier();
+                if (lane < 16) {
+                    float mx = maximum[lane];
+                    for (int j = 0; j < 16; ++j) mx = fmaxf(mx, score[lane * 17 + j]);
+                    const float a = isfinite(mx) ? expf(maximum[lane] - mx) : 1;
+                    float den = denominator[lane] * a;
+                    for (int j = 0; j < 16; ++j) {
+                        const float sc = score[lane * 17 + j];
+                        const float p = isfinite(sc) ? expf(sc - mx) : 0;
+                        const uint16_t hi = f32_to_bf16(p);
+                        prob_hi[lane * 24 + j] = hi;
+                        prob_lo[lane * 24 + j] = f32_to_bf16(p - bf16_to_f32(hi));
+                        den += p;
+                    }
+                    maximum[lane] = mx;
+                    denominator[lane] = den;
+                    alpha[lane] = a;
                 }
             }
-            __syncthreads();
-            if (tid < 16) {
-                float mx = maximum[tid];
-                for (int j = 0; j < 16; ++j) mx = fmaxf(mx, score[tid * 16 + j]);
-                const float a = isfinite(mx) ? expf(maximum[tid] - mx) : 1;
-                float den = denominator[tid] * a;
-                for (int j = 0; j < 16; ++j) {
-                    const float p =
-                        isfinite(score[tid * 16 + j]) ? expf(score[tid * 16 + j] - mx) : 0;
-                    const uint16_t hi = f32_to_bf16(p);
-                    prob_hi[tid * 24 + j] = hi;
-                    prob_lo[tid * 24 + j] = f32_to_bf16(p - bf16_to_f32(hi));
-                    den += p;
-                }
-                maximum[tid] = mx;
-                denominator[tid] = den;
-                alpha[tid] = a;
-            }
-            // Read before the in-place transpose overwrites keys. Query remains resident.
-            uint16_t held[64];
-#pragma unroll
-            for (int j = 0; j < 64; ++j) {
-                const int flat = tid + j * 128;
-                held[j] = keys[(flat / 512) * 584 + flat % 512];
-            }
-            __syncthreads();
-#pragma unroll
-            for (int j = 0; j < 64; ++j) {
-                const int flat = tid + j * 128;
-                keys[(flat % 512) * 16 + flat / 512] = held[j];
-            }
-            __syncthreads();
+            lds_barrier();
             const auto hi = frag(prob_hi, 24, 0, 0, lane), lo = frag(prob_lo, 24, 0, 0, lane);
+            float al[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) al[j] = alpha[(lane >> 4) * 8 + j];
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) value[nt][j] *= alpha[(lane >> 4) * 8 + j];
-                const auto v = frag(keys, 16, wave * 128 + nt * 16, 0, lane);
+                for (int j = 0; j < 8; ++j) value[nt][j] *= al[j];
+                /* Direct transposed read from [16][584] (stride 292 dwords, conflict-free). */
+                const auto v = fragT(keys, 584, wave * 128 + nt * 16, 0, lane);
                 value[nt] = mma(hi, v, value[nt]);
                 value[nt] = mma(lo, v, value[nt]);
             }
-            __syncthreads();
         }
     }
 
@@ -1235,7 +1248,8 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
                   "the union's hash lives in the key tile");
     __shared__ __align__(16) uint16_t query[16 * 520], keys[16 * 520], prob_hi[16 * 24],
         prob_lo[16 * 24];
-    __shared__ float score[16 * 16], maximum[16], denominator[16], alpha[16];
+    __shared__ __align__(32) float qk_part[4][32 * 8];
+    __shared__ float score[16 * 17], maximum[16], denominator[16], alpha[16];
     __shared__ long source[16];
     __shared__ long own[PAIR ? 32 : 1];
     __shared__ short pair_of[UNION ? kUnionBlocks : 1], only_b[UNION ? kUnionBlocks : 1];
@@ -1345,7 +1359,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
     }
     const int begin = (int)((long)live * split / m.splits),
               end = (int)((long)live * (split + 1) / m.splits);
-    __syncthreads();
+    lds_barrier();
     for (int start = begin; start < end; start += 16) {
         bool second = false;
         if constexpr (UNION) {
@@ -1366,7 +1380,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
                 own[16 + tid] = row[1];
                 source[tid] = row[0] >= 0 ? row[0] : row[1];
             }
-            __syncthreads();
+            lds_barrier();
         } else if constexpr (PAIR) {
             bool conflict = false;
             if (tid < 16) {
@@ -1396,7 +1410,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
                 source[tid] =
                     page >= 0 && page < m.pages ? (long)page * m.kp + (token % m.bs) * m.kt : -1;
             }
-            __syncthreads();
+            lds_barrier();
         }
         for (int pass = 0; pass < (second ? 2 : 1); ++pass) {
             if constexpr (PAIR)
@@ -1405,7 +1419,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
                         const long first = own[tid], other = own[16 + tid];
                         source[tid] = first >= 0 && other >= 0 && first != other ? other : -1;
                     }
-                    __syncthreads();
+                    lds_barrier();
                 }
             if constexpr (WIDE) {
                 /* Unconditional loads (an absent row reads row 0 and is zeroed after) so all
@@ -1430,63 +1444,63 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
                         source[token] >= 0 ? elem(kv + source[token] + col) : 0;
                 }
             }
-            __syncthreads();
-            if (!wave) {
+            lds_barrier();
+            {
+                /* All 4 waves split K = 512 into 4x128 (8 WMMAs each), matching attend_rows. */
                 v8f dot = { 0 };
+                const int d0 = wave * 128;
 #pragma unroll
-                for (int d = 0; d < 512; d += 16)
-                    dot = mma(frag(query, 520, 0, d, lane), frag(keys, 520, 0, d, lane), dot);
+                for (int d = 0; d < 128; d += 16)
+                    dot = mma(frag(query, 520, 0, d0 + d, lane), frag(keys, 520, 0, d0 + d, lane),
+                              dot);
+                *(v8f*)&qk_part[wave][lane * 8] = dot;
+            }
+            lds_barrier();
+            if (!wave) {
+                v8f dot = *(const v8f*)&qk_part[0][lane * 8];
+#pragma unroll
+                for (int k = 1; k < 4; ++k) dot += *(const v8f*)&qk_part[k][lane * 8];
+                const int col = lane & 15;
+                bool visible = source[col] >= 0;
+                if constexpr (PAIR) visible = visible && own[(lane >> 4) * 16 + col] == source[col];
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    const int head = (lane >> 4) * 8 + j, col = lane & 15;
-                    bool visible = source[col] >= 0;
-                    if constexpr (PAIR)
-                        visible = visible && own[(lane >> 4) * 16 + col] == source[col];
-                    score[head * 16 + col] = visible ? dot[j] * m.scale : -INFINITY;
+                    const int head = (lane >> 4) * 8 + j;
+                    score[head * 17 + col] = visible ? dot[j] * m.scale : -INFINITY;
+                }
+                wave_lds_barrier();
+                if (lane < 16) {
+                    float mx = maximum[lane];
+                    for (int j = 0; j < 16; ++j) mx = fmaxf(mx, score[lane * 17 + j]);
+                    const float a = isfinite(mx) ? expf(maximum[lane] - mx) : 1;
+                    float den = denominator[lane] * a;
+                    for (int j = 0; j < 16; ++j) {
+                        const float sc = score[lane * 17 + j];
+                        const float p = isfinite(sc) ? expf(sc - mx) : 0;
+                        const uint16_t hi = f32_to_bf16(p);
+                        prob_hi[lane * 24 + j] = hi;
+                        prob_lo[lane * 24 + j] = f32_to_bf16(p - bf16_to_f32(hi));
+                        den += p;
+                    }
+                    maximum[lane] = mx;
+                    denominator[lane] = den;
+                    alpha[lane] = a;
                 }
             }
-            __syncthreads();
-            if (tid < 16) {
-                float mx = maximum[tid];
-                for (int j = 0; j < 16; ++j) mx = fmaxf(mx, score[tid * 16 + j]);
-                const float a = isfinite(mx) ? expf(maximum[tid] - mx) : 1;
-                float den = denominator[tid] * a;
-                for (int j = 0; j < 16; ++j) {
-                    const float p =
-                        isfinite(score[tid * 16 + j]) ? expf(score[tid * 16 + j] - mx) : 0;
-                    const uint16_t hi = f32_to_bf16(p);
-                    prob_hi[tid * 24 + j] = hi;
-                    prob_lo[tid * 24 + j] = f32_to_bf16(p - bf16_to_f32(hi));
-                    den += p;
-                }
-                maximum[tid] = mx;
-                denominator[tid] = den;
-                alpha[tid] = a;
-            }
-            // Read before the in-place transpose overwrites keys. Query remains resident.
-            uint16_t held[64];
-#pragma unroll
-            for (int j = 0; j < 64; ++j) {
-                const int flat = tid + j * 128;
-                held[j] = keys[(flat / 512) * 520 + flat % 512];
-            }
-            __syncthreads();
-#pragma unroll
-            for (int j = 0; j < 64; ++j) {
-                const int flat = tid + j * 128;
-                keys[(flat % 512) * 16 + flat / 512] = held[j];
-            }
-            __syncthreads();
+            lds_barrier();
             const auto hi = frag(prob_hi, 24, 0, 0, lane), lo = frag(prob_lo, 24, 0, 0, lane);
+            float al[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) al[j] = alpha[(lane >> 4) * 8 + j];
 #pragma unroll
             for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) value[nt][j] *= alpha[(lane >> 4) * 8 + j];
-                const auto v = frag(keys, 16, wave * 128 + nt * 16, 0, lane);
+                for (int j = 0; j < 8; ++j) value[nt][j] *= al[j];
+                /* Direct transposed read from [16][520] (stride 260 dwords, conflict-free). */
+                const auto v = fragT(keys, 520, wave * 128 + nt * 16, 0, lane);
                 value[nt] = mma(hi, v, value[nt]);
                 value[nt] = mma(lo, v, value[nt]);
             }
-            __syncthreads();
         }
     }
 #pragma unroll
