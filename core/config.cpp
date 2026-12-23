@@ -701,6 +701,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "heads of its rows, a faster prefill for the projections at\n"
                 "full width on every card; not bit-identical to heads",
                 &Config::tp_attn_rows, "heads", "rows"),
+        opt_bool("--prefill-staging", "MODE",
+                "on (default) | off -- copy a prefill step's pooled experts onto the card into\n"
+                "the arena's ring before the GEMMs that read them; off reads them in place over\n"
+                "the link instead, which is faster where the link has the room",
+                &Config::prefill_staging, "on", "off"),
         opt_bool("--weight-prefetch", "MODE",
                 "on (default) | off -- read a GEMM's weight into the cache\n"
                 "beside the collective before it; off for an engine that\n"

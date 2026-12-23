@@ -1096,6 +1096,11 @@ struct Config {
      * collectives (RadBuildCtx::weight_prefetch_off), for an engine that shares its cards with
      * another server, where the second lane's read costs a queue switch every decode step. */
     bool  weight_prefetch = true;
+    /* --prefill-staging on|off: on (default) copies a prefill step's pooled experts into the
+     * arena's ring before the GEMMs that read them; off reads them in place over the link
+     * instead, which is faster where the link has the room (4028 -> 3825 ms cold 22k prefills
+     * on the same binary). */
+    bool  prefill_staging = true;
     /* --row-prefetch: read a host gather's table rows on the mapped tier ahead of or beside its
      * kernel (runtime/rowprefetch.h); CtxDesc::row_prefetch. */
     bool  row_prefetch = true;

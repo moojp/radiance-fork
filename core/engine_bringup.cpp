@@ -3663,7 +3663,8 @@ int Engine::start() {
 
         /* The prefill stager, where the budget made room. Only a step larger than every smaller
          * arena level finds the region unlent, so that is the smallest pass it arms for. */
-        if (r->program.arena_stage_bytes > 0 && r->plan.dynamic && !r->arena_levels.empty()) {
+        if (cfg_.prefill_staging && r->program.arena_stage_bytes > 0 && r->plan.dynamic &&
+            !r->arena_levels.empty()) {
             /* The smallest pass is one past every level that lends the ring. The span's shared
              * level does not: it keeps its own place for it, right above its buffers and the
              * guard, wherever that is below the region at the top (stager.h). */
