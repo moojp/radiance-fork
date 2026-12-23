@@ -227,9 +227,6 @@ static int read_cfg(Cfg& c, const RadModelMeta* m) {
     c.kv_src = gl(m, "attention.kv_source_layers");
     c.idx_src = gl(m, "attention.indexer.source_layers");
     c.ced_replay = gi(m, "attention.ced_replay", 1);
-    /* The A/B instrument: one binary, one container, the split on or off. RADIANCE_DS41_CED=0 is the
-     * full path (the control); any other value forces it on. Unset, the checkpoint decides. */
-    if (const char* s = std::getenv("RADIANCE_DS41_CED"); s && s[0]) c.ced_replay = (s[0] == '0' && s[1] == 0) ? 0 : 1;
     c.ced_band_rows = gi(m, "attention.ced_band_rows", 0);
     c.ced_force = gi(m, "attention.ced_force", 0);
     c.ple = gl(m, "ple.layers");
