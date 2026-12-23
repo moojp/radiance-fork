@@ -67,6 +67,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -5715,7 +5716,66 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
     return true;
 }
 
+/* Locks the host memory ROCr shares with the cards for its own use. The thunk maps it shared and anonymous
+ * ("/dev/zero (deleted)" in /proc/self/maps) and leaves it unlocked: with one model on four cards up to 380 MiB
+ * in 200 ranges. The driver mirrors it like a pinned range
+ * (lock_against_swap), so compaction moving one of its pages stops every queue of the process; while memory is
+ * short the kernel moves the next page before the driver has restored the last, and the cards never resume.
+ * With vm.compact_unevictable_allowed=0 compaction leaves locked pages alone (warn_if_locked_pages_move), so
+ * these have to be locked like the pinned ranges. New ranges appear as streams and queues are made: a thread
+ * looks every two seconds. RADIANCE_LOCK_RUNTIME=0 turns it off. */
+static void lock_runtime_ranges(std::set<std::pair<uintptr_t, uintptr_t>>* known) {
+    std::FILE* f = std::fopen("/proc/self/maps", "re");
+    if (!f) return;
+    std::set<std::pair<uintptr_t, uintptr_t>> now;
+    char line[512];
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long lo = 0, hi = 0;
+        char perm[8] = {0};
+        if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) != 3 || std::strcmp(perm, "rw-s") ||
+            !std::strstr(line, "/dev/zero (deleted)"))
+            continue;
+        now.insert({ (uintptr_t)lo, (uintptr_t)hi });
+    }
+    std::fclose(f);
+    for (const auto& r : now)
+        if (!known->count(r)) lock_against_swap((void*)r.first, (int64_t)(r.second - r.first), "a runtime range");
+    *known = std::move(now);
+}
+
+static void keep_runtime_locked() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (const char* e = std::getenv("RADIANCE_LOCK_RUNTIME"); e && *e == '0') return;
+        std::thread([] {
+            std::set<std::pair<uintptr_t, uintptr_t>> known;
+            for (int n = 0;; ++n) {
+                if (n % 30 == 0) known.clear();   /* once a minute all of them: a range may be remapped in place */
+                lock_runtime_ranges(&known);
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+        }).detach();
+    });
+}
+
+/* Said once, when a range large enough to leave the host short of free memory is pinned: compaction moves
+ * locked pages too unless the host says otherwise, and each move stops the cards. */
+static void warn_if_locked_pages_move(int64_t len) {
+    static std::atomic<bool> said{false};
+    if (len < ((int64_t)16 << 30) || said.exchange(true)) return;
+    std::FILE* f = std::fopen("/proc/sys/vm/compact_unevictable_allowed", "re");
+    if (!f) return;
+    const int c = std::fgetc(f);
+    std::fclose(f);
+    if (c == '1')
+        RAD_WARN("device: %s of host memory pinned, and the kernel may move locked pages when it compacts memory "
+                 "(vm.compact_unevictable_allowed is 1): every card stops for as long as that takes, seconds where "
+                 "free memory is short. sysctl vm.compact_unevictable_allowed=0 keeps them in place",
+                 humanb(len).c_str());
+}
+
 void* pin_pieces(int64_t bytes) {
+    keep_runtime_locked();
     std::vector<hsa_agent_t> cards;
     for (const Dev& d : G().dev) cards.push_back(d.agent);
     if (!svm_in_place()) return pin_whole(bytes, cards);
@@ -5750,6 +5810,7 @@ void* pin_pieces(int64_t bytes) {
         ::munmap(p, (size_t)len);
         return nullptr;
     }
+    warn_if_locked_pages_move(len);
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
     return p;
