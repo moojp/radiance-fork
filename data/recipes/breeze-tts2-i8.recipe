@@ -1,0 +1,42 @@
+# breeze-tts2-i8.recipe -- Breeze-TTS-2 with IQ8R int8 backbone and depth decoder trunks
+# (~4.1 GiB total), bf16 text encoder and vocoder, and f32 reference encoder.
+#
+#   rad-convert <Breeze-TTS-2 directory> \
+#       --recipe data/recipes/breeze-tts2-i8.recipe -o breeze-tts2-i8.rad
+#
+# Every linear in the Qwen3 backbone (lm.*, 28L: 1024, 2048, 6144, 12288) and the depth decoder
+# (dep.*, 12L: 256, 1024, 8192, 16384) has both dimensions a multiple of 256, so both stacks use
+# IQ8R (symmetric int8 codes in the 128-wide Hadamard domain, a u8 scale per [1 x 256] of K under
+# a bf16 row scale, scale-searched RTN; no calibration data needed).
+#
+# The text encoder (enc.*, D=1152, run once per prompt), embeddings, LM/depth heads, dep.in
+# projector, and norms keep their checkpoint bf16 encoding. The codec and reference encoder follow
+# breeze-tts2-bf16.recipe.
+
+lm.*.q.weight                        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+lm.*.k.weight                        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+lm.*.v.weight                        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+lm.*.o.weight                        rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+lm.*.gate_up.weight                  rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+lm.*.down.weight                     rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+dep.*.q.weight                       rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dep.*.k.weight                       rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dep.*.v.weight                       rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dep.*.o.weight                       rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dep.*.gate_up.weight                 rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+dep.*.down.weight                    rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+
+dep.heads.weight                     cast dtype=bf16
+# The reference-audio encoder and Euclidean RVQ run in their released f32 precision.
+ref.*                                cast dtype=f32
+codec.*.n1.weight                    cast dtype=f32
+codec.*.n2.weight                    cast dtype=f32
+codec.*.ls1.weight                   cast dtype=f32
+codec.*.ls2.weight                   cast dtype=f32
+codec.norm.weight                    cast dtype=f32
+codec.up*.ln.*                       cast dtype=f32
+codec.up*.gamma                      cast dtype=f32
+codec.*.alpha                        cast dtype=f32
+codec.*.beta                         cast dtype=f32
+codec.*                              cast dtype=bf16

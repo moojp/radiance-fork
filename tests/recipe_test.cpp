@@ -1180,4 +1180,27 @@ TEST(the_moss_image_recipes_cast_the_whole_vae_to_bf16) {
     }
 }
 
+TEST(the_breeze_tts2_i8_recipe_decides_the_trunks_codec_and_reference) {
+    Recipe r;
+    REQUIRE(load_shipped("breeze-tts2-i8.recipe", &r));
+    CHECK_EQ(r.rules().size(), (size_t)24);
+    check_iq8r(r, { "lm.0.q.weight", "lm.27.k.weight", "lm.14.v.weight", "lm.0.o.weight",
+                    "lm.27.gate_up.weight", "lm.0.down.weight",
+                    "dep.0.q.weight", "dep.11.k.weight", "dep.5.v.weight", "dep.0.o.weight",
+                    "dep.11.gate_up.weight", "dep.0.down.weight" }, true);
+    check_rule(r, "dep.heads.weight", "cast", { { "dtype", "bf16" } });
+    check_rules(r, { "ref.first.weight", "ref.0.qkv.weight", "ref.cb0.weight" },
+                "cast", { { "dtype", "f32" } });
+    check_rules(r, { "codec.0.n1.weight", "codec.0.n2.weight", "codec.0.ls1.weight",
+                     "codec.0.ls2.weight", "codec.norm.weight", "codec.up0.ln.weight",
+                     "codec.up1.gamma", "codec.b0.r0.s0.alpha", "codec.snake_out.beta" },
+                "cast", { { "dtype", "f32" } });
+    check_rules(r, { "codec.cb0.weight", "codec.0.qkv.weight", "codec.conv_out.weight" },
+                "cast", { { "dtype", "bf16" } });
+    check_kept(r, { "enc.0.qkv.weight", "enc.25.down.weight", "enc.tok.weight", "enc.proj.weight",
+                    "lm.0.attn_norm.weight", "lm.0.q_norm.weight", "lm.norm.weight",
+                    "lm.head.weight", "dep.0.attn_norm.weight", "dep.in.weight", "dep.norm.weight",
+                    "frame.codebooks.weight" });
+}
+
 RAD_TEST_MAIN()
