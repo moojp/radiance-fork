@@ -75,8 +75,9 @@ __device__ __forceinline__ void r4d_ar_wres_pre_load(
     const unsigned short* __restrict__ s, int row, int i0, int n, int ns, long sld,
     R4dArWresPre& p) {
   const unsigned short* srow = s + (long)row * sld + i0;
-  for (int k = 0; k < ns; ++k)
-    p.h[k] = *reinterpret_cast<const int4*>(srow + (long)k * n);
+#pragma unroll
+  for (int k = 0; k < R4D_ARWRES_MAX; ++k)
+    if (k < ns) p.h[k] = *reinterpret_cast<const int4*>(srow + (long)k * n);
 }
 
 // Apply the wide-residual write from pre-loaded register words.
@@ -92,20 +93,23 @@ __device__ __forceinline__ void r4d_ar_wres_apply(
     uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
   }
   unsigned short* srow = s + (long)row * sld + i0;
-  for (int k = 0; k < ns; ++k) {
-    const float g = c.gamma[k], b = c.beta[k];
-    const int4 in = p.h[k];
-    const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
-    uint32_t o[4];
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
-      const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
-      const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
-      o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+  for (int k = 0; k < R4D_ARWRES_MAX; ++k) {
+    if (k < ns) {
+      const float g = c.gamma[k], b = c.beta[k];
+      const int4 in = p.h[k];
+      const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+      uint32_t o[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
+        const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
+        const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
+        o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+      }
+      *reinterpret_cast<int4*>(srow + (long)k * n) =
+          make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
     }
-    *reinterpret_cast<int4*>(srow + (long)k * n) =
-        make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
   }
 }
 
@@ -122,19 +126,22 @@ __device__ __forceinline__ void r4d_ar_wres_word(
     uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
   }
   unsigned short* srow = s + (long)row * sld + i0;
-  for (int k = 0; k < ns; ++k) {
-    const float g = c.gamma[k], b = c.beta[k];
-    int4* sp = reinterpret_cast<int4*>(srow + (long)k * n);
-    const int4 in = *sp;
-    const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
-    uint32_t o[4];
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
-      const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
-      const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
-      o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+  for (int k = 0; k < R4D_ARWRES_MAX; ++k) {
+    if (k < ns) {
+      const float g = c.gamma[k], b = c.beta[k];
+      int4* sp = reinterpret_cast<int4*>(srow + (long)k * n);
+      const int4 in = *sp;
+      const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+      uint32_t o[4];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
+        const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
+        const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
+        o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
+      }
+      *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
     }
-    *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
   }
 }
