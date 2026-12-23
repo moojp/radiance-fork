@@ -170,17 +170,50 @@ __global__ void twoshot_4rank_coded_u4_kernel(
   const int gw    = lane >> 3;
 
   __shared__ unsigned int s_seq, s_slot;
+  __shared__ float s_wgamma[R4D_ARWRES_MAX], s_wbeta[R4D_ARWRES_MAX];
 
   const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
   r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot, (unsigned int)pieces);
   const unsigned int v0 = 2u * s_seq - 1u;
   const int parity = (int)s_slot;
 
+  if constexpr (WRES) {
+    if (tid < R4D_ARWRES_MAX) {
+      if (tid < wres.ns) {
+        s_wbeta[tid] = arw_rnd(2.0f * arw_sigm(arw_coef_at(wres.wl, wres.wbf16, wres.wst, tid)));
+        const float fg = wres.mf * arw_sigm(-arw_coef_at(wres.rl, wres.rbf16, wres.rst, tid));
+        s_wgamma[tid] = arw_rnd(1.0f - fg);
+      } else {
+        s_wbeta[tid] = 0.0f;
+        s_wgamma[tid] = 0.0f;
+      }
+    }
+  }
+
   const int sc_max = sh.sc_max;
   const int cpb = (sc_max + nb - 1) / nb;
   const int cA = b * cpb;
   const int cB = (cA + cpb < sc_max) ? (cA + cpb) : sc_max;
   const int pc = PIECED ? ((cpb + pieces - 1) / pieces) : cpb;
+
+#if defined(__HIP_DEVICE_COMPILE__)
+  using gu4_t   = __attribute__((address_space(1))) r4d_u32x4*;
+  using gcu4_t  = __attribute__((address_space(1))) const r4d_u32x4*;
+  using gu32_t  = __attribute__((address_space(1))) unsigned int*;
+  using gcu32_t = __attribute__((address_space(1))) const unsigned int*;
+#else
+  using gu4_t   = r4d_u32x4*;
+  using gcu4_t  = const r4d_u32x4*;
+  using gu32_t  = unsigned int*;
+  using gcu32_t = const unsigned int*;
+#endif
+  auto ld_u4 = [](gcu4_t p, long idx) -> uint4 {
+    const r4d_u32x4 v = p[idx];
+    return make_uint4(v.x, v.y, v.z, v.w);
+  };
+  auto st_u4 = [](gu4_t p, long idx, uint4 v) {
+    p[idx] = r4d_u32x4{ v.x, v.y, v.z, v.w };
+  };
 
   char* pslot[NPEERS];
 #pragma unroll
@@ -192,11 +225,6 @@ __global__ void twoshot_4rank_coded_u4_kernel(
   const int4* my_in  = in4  + (size_t)sh.off[rank] * kLpg;
   int4*       my_out = out4 + (size_t)sh.off[rank] * kLpg;
 
-  R4dArWresCoeff wcoef;
-  if constexpr (WRES) {
-    r4d_ar_wres_load_coeffs(wres.wl, wres.rl, wres.ns, wres.wbf16, wres.wst,
-                            wres.rbf16, wres.rst, wres.mf, wcoef);
-  }
   auto wres_store = [&](size_t idx, int4 val) {
     if constexpr (WRES) {
       const uint32_t u = (uint32_t)idx;
@@ -205,7 +233,30 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       if (row * n8 > u) --row;
       while ((row + 1u) * n8 <= u) ++row;
       const int col = (int)((u - row * n8) << 3);
-      r4d_ar_wres_word(wres.s_buf, (int)row, col, wres.n, wres.ns, wres.sld, val, wcoef);
+      const uint32_t wu[4] = { (uint32_t)val.x, (uint32_t)val.y,
+                               (uint32_t)val.z, (uint32_t)val.w };
+      float uv[8];
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        uv[2 * q] = arw_bf((unsigned short)wu[q]);
+        uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
+      }
+      unsigned short* srow = wres.s_buf + (long)row * wres.sld + col;
+      for (int k = 0; k < wres.ns; ++k) {
+        const float g = s_wgamma[k], bt = s_wbeta[k];
+        int4* sp = reinterpret_cast<int4*>(srow + (long)k * wres.n);
+        const int4 in = *sp;
+        const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
+        uint32_t o[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const float k0 = arw_rnd(arw_bf((unsigned short)w[q]) * g);
+          const float k1 = arw_rnd(arw_bf((unsigned short)(w[q] >> 16)) * g);
+          o[q] = (uint32_t)arw_rne(k0 + uv[2 * q] * bt) |
+                 ((uint32_t)arw_rne(k1 + uv[2 * q + 1] * bt) << 16);
+        }
+        *sp = make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+      }
     }
   };
 
@@ -213,17 +264,17 @@ __global__ void twoshot_4rank_coded_u4_kernel(
   auto push1 = [&](int j) {
     const int pA = PIECED ? (cA + j * pc) : cA;
     const int pB = PIECED ? (pA + pc < cB ? pA + pc : cB) : cB;
-    for (int i = 0; i < NPEERS; ++i) {
-      const int p = (i + rank) % NPEERS;
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) {
       const int owner = peers.rank[p];
       const int g_len = sh.off[owner + 1] - sh.off[owner];
       const int c_len = (g_len + kCg - 1) / kCg;
       const int cE = pB < c_len ? pB : c_len;
       if (pA >= cE) continue;
       const int4* src = in4 + (size_t)sh.off[owner] * kLpg;
-      uint4* dst_pay = (uint4*)pslot[p];
-      uint4* dst_base = (uint4*)(pslot[p] + base_off_bytes);
-      unsigned int* dst_spill = (unsigned int*)(pslot[p] + shad_off_bytes);
+      gu4_t  dst_pay   = (gu4_t)pslot[p];
+      gu4_t  dst_base  = (gu4_t)(pslot[p] + base_off_bytes);
+      gu32_t dst_spill = (gu32_t)(pslot[p] + shad_off_bytes);
       for (int c = pA + wid; c < cE; c += nwarp) {
         const long cbase = (long)c * (kNu4 * kWave) + lane;
         auto enc_t = [&](int t, unsigned& b32) -> R4dArcEnc {
@@ -244,12 +295,12 @@ __global__ void twoshot_4rank_coded_u4_kernel(
         unsigned b0, b1, b2, b3;
         const R4dArcEnc e0 = enc_t(0, b0);
         const R4dArcEnc e1 = enc_t(1, b1);
-        dst_pay[cbase + 0 * kWave] = make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]);
+        st_u4(dst_pay, cbase + 0 * kWave, make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]));
         const R4dArcEnc e2 = enc_t(2, b2);
-        dst_pay[cbase + 1 * kWave] = make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]);
+        st_u4(dst_pay, cbase + 1 * kWave, make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]));
         const R4dArcEnc e3 = enc_t(3, b3);
-        dst_pay[cbase + 2 * kWave] = make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]);
-        if (lane == 0) dst_base[c] = make_uint4(b0, b1, b2, b3);
+        st_u4(dst_pay, cbase + 2 * kWave, make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
+        if (lane == 0) st_u4(dst_base, c, make_uint4(b0, b1, b2, b3));
       }
     }
   };
@@ -261,29 +312,27 @@ __global__ void twoshot_4rank_coded_u4_kernel(
     const int cE = pB < my_c_len ? pB : my_c_len;
     if (pA < cE) {
 
-    const uint4*        peer_pay[WS];
-    const uint4*        peer_base[WS];
-    const unsigned int* peer_spill[WS];
+    gcu4_t  peer_pay[NPEERS];
+    gcu4_t  peer_base[NPEERS];
+    gcu32_t peer_spill[NPEERS];
 #pragma unroll
-    for (int r = 0; r < WS; ++r) {
-      const char* base = my_base + ((size_t)parity * WS + r) * (size_t)slot_stride_bytes;
-      peer_pay[r]   = (const uint4*)base;
-      peer_base[r]  = (const uint4*)(base + base_off_bytes);
-      peer_spill[r] = (const unsigned int*)(base + shad_off_bytes);
+    for (int p = 0; p < NPEERS; ++p) {
+      const char* base = my_base + ((size_t)parity * WS + peers.rank[p]) * (size_t)slot_stride_bytes;
+      peer_pay[p]   = (gcu4_t)base;
+      peer_base[p]  = (gcu4_t)(base + base_off_bytes);
+      peer_spill[p] = (gcu32_t)(base + shad_off_bytes);
     }
 
     for (int c = pA + wid; c < cE; c += nwarp) {
       const long cbase = (long)c * (kNu4 * kWave) + lane;
       uint4 pbase[NPEERS];
 #pragma unroll
-      for (int p = 0; p < NPEERS; ++p) pbase[p] = peer_base[peers.rank[p]][c];
+      for (int p = 0; p < NPEERS; ++p) pbase[p] = ld_u4(peer_base[p], c);
 
       auto push_u4 = [&](int u, uint4 q) {
 #pragma unroll
-        for (int i = 0; i < NPEERS; ++i) {
-          const int p = (i + rank) % NPEERS;
-          ((uint4*)(pslot[p] + b_off_bytes))[cbase + u * kWave] = q;
-        }
+        for (int p = 0; p < NPEERS; ++p)
+          st_u4((gu4_t)(pslot[p] + b_off_bytes), cbase + u * kWave, q);
       };
 
       auto do_t = [&](int t, const unsigned int w0[NPEERS], const unsigned int w1[NPEERS],
@@ -303,14 +352,17 @@ __global__ void twoshot_4rank_coded_u4_kernel(
                        : my_in[(size_t)g * kLpg + lig];
             } else {
               const int pi = (r < rank) ? r : (r - 1);
-              const unsigned bw = (t == 0) ? pbase[pi].x :
-                                  (t == 1) ? pbase[pi].y :
-                                  (t == 2) ? pbase[pi].z : pbase[pi].w;
+              const uint4 pb = (pi == 0) ? pbase[0] : (pi == 1 ? pbase[1] : pbase[2]);
+              const unsigned bw = (t == 0) ? pb.x : (t == 1) ? pb.y : (t == 2) ? pb.z : pb.w;
               const unsigned base = (bw >> (gw * 8)) & 0xFFu;
+              const unsigned rw0 = (pi == 0) ? w0[0] : (pi == 1 ? w0[1] : w0[2]);
+              const unsigned rw1 = (pi == 0) ? w1[0] : (pi == 1 ? w1[1] : w1[2]);
+              const unsigned rw2 = (pi == 0) ? w2[0] : (pi == 1 ? w2[1] : w2[2]);
               if (base == 0xFFu) {
-                v = make_int4((int)w0[pi], (int)w1[pi], (int)w2[pi], (int)peer_spill[r][sh_idx]);
+                gcu32_t sp_ptr = (pi == 0) ? peer_spill[0] : (pi == 1 ? peer_spill[1] : peer_spill[2]);
+                v = make_int4((int)rw0, (int)rw1, (int)rw2, (int)sp_ptr[sh_idx]);
               } else {
-                v = r4d_arc_dec_fast(w0[pi], w1[pi], w2[pi], base);
+                v = r4d_arc_dec_fast(rw0, rw1, rw2, base);
               }
             }
             unpack_bf16_add(v, acc);
@@ -327,10 +379,8 @@ __global__ void twoshot_4rank_coded_u4_kernel(
           e.w[0] = (unsigned)o.x; e.w[1] = (unsigned)o.y; e.w[2] = (unsigned)o.z;
           const size_t sh_idx = ((size_t)c * 4 + t) * kWave + lane;
 #pragma unroll
-          for (int i = 0; i < NPEERS; ++i) {
-            const int p = (i + rank) % NPEERS;
-            ((unsigned int*)(pslot[p] + b_off_bytes + shad_off_bytes))[sh_idx] = (unsigned)o.w;
-          }
+          for (int p = 0; p < NPEERS; ++p)
+            ((gu32_t)(pslot[p] + b_off_bytes + shad_off_bytes))[sh_idx] = (unsigned)o.w;
         }
         return e;
       };
@@ -340,29 +390,31 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       unsigned b0, b1, b2, b3;
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) {
-        qA[p] = peer_pay[peers.rank[p]][cbase + 0 * kWave];
-        qB[p] = peer_pay[peers.rank[p]][cbase + 1 * kWave];
+        qA[p] = ld_u4(peer_pay[p], cbase + 0 * kWave);
+        qB[p] = ld_u4(peer_pay[p], cbase + 1 * kWave);
       }
+#pragma unroll
       for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].x; w1[p] = qA[p].y; w2[p] = qA[p].z; }
       const R4dArcEnc e0 = do_t(0, w0, w1, w2, b0);
+#pragma unroll
       for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].w; w1[p] = qB[p].x; w2[p] = qB[p].y; }
       const R4dArcEnc e1 = do_t(1, w0, w1, w2, b1);
       push_u4(0, make_uint4(e0.w[0], e0.w[1], e0.w[2], e1.w[0]));
 #pragma unroll
-      for (int p = 0; p < NPEERS; ++p) qA[p] = peer_pay[peers.rank[p]][cbase + 2 * kWave];
+      for (int p = 0; p < NPEERS; ++p) qA[p] = ld_u4(peer_pay[p], cbase + 2 * kWave);
+#pragma unroll
       for (int p = 0; p < NPEERS; ++p) { w0[p] = qB[p].z; w1[p] = qB[p].w; w2[p] = qA[p].x; }
       const R4dArcEnc e2 = do_t(2, w0, w1, w2, b2);
       push_u4(1, make_uint4(e1.w[1], e1.w[2], e2.w[0], e2.w[1]));
+#pragma unroll
       for (int p = 0; p < NPEERS; ++p) { w0[p] = qA[p].y; w1[p] = qA[p].z; w2[p] = qA[p].w; }
       const R4dArcEnc e3 = do_t(3, w0, w1, w2, b3);
       push_u4(2, make_uint4(e2.w[2], e3.w[0], e3.w[1], e3.w[2]));
       if (lane == 0) {
         const uint4 bu = make_uint4(b0, b1, b2, b3);
 #pragma unroll
-        for (int i = 0; i < NPEERS; ++i) {
-          const int p = (i + rank) % NPEERS;
-          ((uint4*)(pslot[p] + b_off_bytes + base_off_bytes))[c] = bu;
-        }
+        for (int p = 0; p < NPEERS; ++p)
+          st_u4((gu4_t)(pslot[p] + b_off_bytes + base_off_bytes), c, bu);
       }
     }
     }
@@ -370,6 +422,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
 
   // ---- Phase 3: streaming local lossless decode -> out4
   auto assemble_range = [&](int pA, int pB) {
+#pragma unroll
     for (int p = 0; p < NPEERS; ++p) {
       const int owner = peers.rank[p];
       const int g_len = sh.off[owner + 1] - sh.off[owner];
@@ -378,13 +431,13 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       if (pA >= cE) continue;
       const char* baseB = my_base +
           ((size_t)parity * WS + owner) * (size_t)slot_stride_bytes + b_off_bytes;
-      const uint4*        src_pay   = (const uint4*)baseB;
-      const uint4*        src_base  = (const uint4*)(baseB + base_off_bytes);
-      const unsigned int* src_spill = (const unsigned int*)(baseB + shad_off_bytes);
+      gcu4_t  src_pay   = (gcu4_t)baseB;
+      gcu4_t  src_base  = (gcu4_t)(baseB + base_off_bytes);
+      gcu32_t src_spill = (gcu32_t)(baseB + shad_off_bytes);
       int4* dst = out4 + (size_t)sh.off[owner] * kLpg;
       for (int c = pA + wid; c < cE; c += nwarp) {
         const long cbase = (long)c * (kNu4 * kWave) + lane;
-        const uint4 bu = src_base[c];
+        const uint4 bu = ld_u4(src_base, c);
         auto dec_t = [&](int t, unsigned bw, unsigned int w0, unsigned int w1, unsigned int w2) {
           const int g = c * kCg + t * kGpw + gw;
           if (g < g_len) {
@@ -400,11 +453,11 @@ __global__ void twoshot_4rank_coded_u4_kernel(
             else                dst[(size_t)g * kLpg + lig] = v;
           }
         };
-        const uint4 q0 = src_pay[cbase + 0 * kWave];
-        const uint4 q1 = src_pay[cbase + 1 * kWave];
+        const uint4 q0 = ld_u4(src_pay, cbase + 0 * kWave);
+        const uint4 q1 = ld_u4(src_pay, cbase + 1 * kWave);
         dec_t(0, bu.x, q0.x, q0.y, q0.z);
         dec_t(1, bu.y, q0.w, q1.x, q1.y);
-        const uint4 q2 = src_pay[cbase + 2 * kWave];
+        const uint4 q2 = ld_u4(src_pay, cbase + 2 * kWave);
         dec_t(2, bu.z, q1.z, q1.w, q2.x);
         dec_t(3, bu.w, q2.y, q2.z, q2.w);
       }
