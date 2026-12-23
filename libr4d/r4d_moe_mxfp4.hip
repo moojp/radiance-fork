@@ -2702,6 +2702,226 @@ __global__ __launch_bounds__(128) R4D_WAVES(7) void moe_mxfp4_small_kpar_decode_
 }
 
 
+/* The decode form of down at K = 2048 with 32-wide activation groups and about one row an expert: a
+ * lane owns 64 of K, so a wave holds a whole weight row and needs neither LDS nor a barrier in its
+ * loop, and up to four rows of an expert share one read of its weights. A wave takes a contiguous
+ * run of column pairs, cut so that every wave gets the same cost, with two columns in flight; the
+ * run's activations stay in registers.
+ *
+ * Weights meet the packed activations in v_dot4_f32_fp8_fp8 without a table: a code's magnitude
+ * bits at bits 2..4 and its sign at bit 7 of a byte read as E4M3 are the value times 2^-6 (the
+ * subnormals cover 0 and 0.5), and the 2^6 goes into the group's exponent. The products of a group
+ * add up in K order of even, then odd columns; the groups add up across the lanes, so the last bits
+ * differ from the row-group form's, as small_kpar's do. */
+struct MxRunCol {
+    r4d_u32x4 w0, w1;
+    uint32_t e;
+};
+struct MxRunAt {
+    int i, u;
+};
+__device__ __forceinline__ int mx_run_u(int v) { return __builtin_amdgcn_readfirstlane(v); }
+__device__ __forceinline__ const uint8_t* mx_run_ptr(const uint8_t* p) {
+    const uint64_t v = (uint64_t)p;
+    return (const uint8_t*)(((uint64_t)(uint32_t)mx_run_u((int)(v >> 32)) << 32) |
+                            (uint32_t)mx_run_u((int)v));
+}
+__device__ __forceinline__ int mx_run_load(const int* p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+/* Eight packed codes to the bytes of the even and of the odd columns, times 2^-6. */
+__device__ __forceinline__ void mx_run_codes(uint32_t v, uint32_t& even, uint32_t& odd) {
+    even = ((v << 4 & 0x80808080u) | (v << 2 & 0x7f7f7f7fu)) & 0x9c9c9c9cu;
+    odd = ((v & 0x80808080u) | (v >> 2 & 0x7f7f7f7fu)) & 0x9c9c9c9cu;
+}
+/* Where wave w of W starts: live expert i, column pair u of it. An expert of r rows costs
+ * (kMxRunCost + r) a pair; the rows before it are its first row, so no running sum is needed. */
+constexpr int kMxRunCost = 3;
+__device__ __forceinline__ MxRunAt mx_run_cut(int w, int W, int live, int rows, int units,
+                                              const int16_t* s_lo, const int16_t* s_hi) {
+    if (w >= W) return { live, 0 };
+    const int lane = threadIdx.x & 31, tot = (kMxRunCost * live + rows) * units,
+              t = (tot / W) * w + (tot % W) * w / W;
+    const int p = 16 * lane;
+    const int base = 16 * (__builtin_popcount(__builtin_amdgcn_ballot_w32(
+                               p < live && (kMxRunCost * p + s_lo[p < live ? p : 0]) * units <= t)) -
+                           1);
+    const int q = base + lane;
+    const int i = mx_run_u(
+        base +
+        __builtin_popcount(__builtin_amdgcn_ballot_w32(
+            lane < 16 && q < live && (kMxRunCost * q + s_lo[q < live ? q : 0]) * units <= t)) -
+        1);
+    const int lo = mx_run_u(s_lo[i]), hi = mx_run_u(s_hi[i]);
+    return { i, mx_run_u((t - (kMxRunCost * i + lo) * units) / (kMxRunCost + hi - lo)) };
+}
+/* Lanes with bit X clear end with u + u[lane ^ X], the others with v + v[lane ^ X]. */
+template <int X>
+__device__ __forceinline__ float mx_run_merge(float u, float v) {
+    const bool hi = (threadIdx.x & X) != 0;
+    return (hi ? v : u) + r4d_xor_lane<X>(hi ? u : v);
+}
+template <int NR>
+__device__ __forceinline__ void mx_run_rows(const uint8_t* a, const float* as, const uint8_t* wb,
+                                            const uint8_t* sb, const int* sorted, int r0, int col0,
+                                            int cols, int cls, uint16_t* y, const MxMeta& m) {
+    const int lane = threadIdx.x & 31;
+    auto fetch = [&](MxRunCol& b, int c) {
+        c = min(c, cols - 1);
+        const uint8_t* const p = wb + (uint32_t)(c * m.wrow[cls]) + (uint32_t)(lane * 32);
+        b.w0 = mx_ldg16(p);
+        b.w1 = mx_ldg16(p + 16);
+        b.e = *(const __attribute__((address_space(1))) uint16_t*)(sb + (uint32_t)(c * m.srow[cls]) +
+                                                                  (uint32_t)(lane * 2));
+    };
+    MxRunCol b[2];
+    fetch(b[0], 0);
+    fetch(b[1], 1);
+    r4d_u32x4 raw[NR][4];
+    float sa[NR][2];
+    int slot[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const uint8_t* const ap = a + (long)(r0 + r) * m.ar + (uint32_t)(lane * 64);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) raw[r][g] = mx_ldg16(ap + 16 * g);
+        const v2f s2 = *(const __attribute__((address_space(1))) v2f*)(
+            as + (long)(r0 + r) * m.asr + (uint32_t)(lane * 2));
+        sa[r][0] = s2[0];
+        sa[r][1] = s2[1];
+        slot[r] = mx_run_load(&sorted[r0 + r]);
+    }
+    uint32_t ar[NR][16];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const bool live = slot[r] >= 0; /* a dropped slot's row is zero */
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const uint32_t lo = raw[r][q >> 1][2 * (q & 1)], hi = raw[r][q >> 1][2 * (q & 1) + 1];
+            ar[r][2 * q] = live ? __builtin_amdgcn_perm(hi, lo, 0x06040200u) : 0u;
+            ar[r][2 * q + 1] = live ? __builtin_amdgcn_perm(hi, lo, 0x07050301u) : 0u;
+        }
+        if (!live) sa[r][0] = sa[r][1] = 0.0f;
+    }
+    for (int c = 0; c < cols; c += 2) {
+        float acc[2][4] = {};
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            uint32_t w[16];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                mx_run_codes(b[q].w0[i], w[2 * i], w[2 * i + 1]);
+                mx_run_codes(b[q].w1[i], w[8 + 2 * i], w[8 + 2 * i + 1]);
+            }
+            const int e0 = b[q].e & 0xff, e1 = b[q].e >> 8;
+            const bool nan = max(e0, e1) == 255; /* E8M0 code 255 */
+#pragma unroll
+            for (int r = 0; r < NR; ++r) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    float g = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k)
+                        g = __builtin_amdgcn_dot4_f32_fp8_fp8(w[8 * h + k], ar[r][8 * h + k], g);
+                    acc[q][r] = fmaf(__builtin_amdgcn_ldexpf(g, (h ? e1 : e0) - 127 + 6), sa[r][h],
+                                     acc[q][r]);
+                }
+                if (nan && slot[r] >= 0) acc[q][r] = __uint_as_float(0x7fc00000u);
+            }
+            fetch(b[q], c + q + 2);
+        }
+        /* Two columns and up to four rows summed over the wave at once: a lane keeps one of the
+         * 2 NR sums. */
+        float v[4], z;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) v[r] = r < NR ? mx_run_merge<1>(acc[0][r], acc[1][r]) : 0.0f;
+        if constexpr (NR == 1)
+            z = r4d_dpp_xor_add<0x164>(r4d_dpp_xor_add<0x162>(v[0]));
+        else if constexpr (NR == 2)
+            z = r4d_dpp_xor_add<0x164>(mx_run_merge<2>(v[0], v[1]));
+        else
+            z = mx_run_merge<4>(mx_run_merge<2>(v[0], v[1]), mx_run_merge<2>(v[2], v[3]));
+        z = r4d_dpp_xor_add<0x168>(z);
+        z += swap16_fi(z);
+        const int row = (lane >> 1) & 3;
+        const uint16_t out = f32_to_bf16(z);
+        if (lane < 2 * NR) y[(long)(r0 + row) * m.yr + col0 + c + (lane & 1)] = out;
+    }
+}
+template <class CH = R4dUnchained>
+__global__ __launch_bounds__(256) R4D_WAVES(8) void moe_mxfp4_run_kernel(
+    const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
+    const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
+    if (CH::on) r4d_chain_wait_vec();
+    __shared__ int16_t s_exp[512], s_lo[512], s_hi[512];
+    __shared__ uint16_t s_cnt[16];
+    const int tid = threadIdx.x, lane = tid & 31, wing = tid >> 5;
+    /* The live experts, 256 a half: both halves' offsets in flight, one prefix over 16 counts. */
+    int lo[2], hi[2], at[2] = { 0, 0 }, live = 0;
+    uint32_t mask[2];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int e = tid + 256 * k;
+        lo[k] = hi[k] = 0;
+        if (e < m.experts) {
+            lo[k] = mx_run_load(&offset[e]);
+            hi[k] = mx_run_load(&offset[e + 1]);
+        }
+    }
+    const int off0 = mx_run_u(mx_run_load(&offset[0])),
+              end = mx_run_u(mx_run_load(&offset[m.experts]));
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        mask[k] = __builtin_amdgcn_ballot_w32(hi[k] > lo[k]);
+        if (lane == 0) s_cnt[8 * k + wing] = (uint16_t)__builtin_popcount(mask[k]);
+    }
+    lds_barrier();
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if (i == wing) at[0] = live;
+        if (i == wing + 8) at[1] = live;
+        live += s_cnt[i];
+    }
+#pragma unroll
+    for (int k = 0; k < 2; ++k)
+        if (hi[k] > lo[k]) {
+            const int d = at[k] + __builtin_popcount(mask[k] & ((1u << lane) - 1u));
+            s_exp[d] = (int16_t)(tid + 256 * k);
+            s_lo[d] = (int16_t)(lo[k] - off0);
+            s_hi[d] = (int16_t)(hi[k] - off0);
+        }
+    lds_barrier();
+    live = mx_run_u(live);
+    const int wave = mx_run_u(blockIdx.x * 8 + wing), waves = gridDim.x * 8;
+    if (!m.no_zero_tail) /* the dropped rows past the last expert's */
+        for (long i = (long)wave * 32 + lane; i < (long)(m.T - end) * m.N; i += waves * 32)
+            y[(long)(end + i / m.N) * m.yr + i % m.N] = 0;
+    if (live) {
+        const int units = m.N / 2;
+        const MxRunAt from = mx_run_cut(wave, waves, live, end - off0, units, s_lo, s_hi),
+                      to = mx_run_cut(wave + 1, waves, live, end - off0, units, s_lo, s_hi);
+        int u0 = from.u;
+        for (int i = from.i; i < to.i || (i == to.i && u0 < to.u); ++i, u0 = 0) {
+            const int u1 = i == to.i ? to.u : units, e = mx_run_u(s_exp[i]), cls = e & 1,
+                      r1 = off0 + mx_run_u(s_hi[i]), col0 = 2 * u0, cols = 2 * (u1 - u0);
+            const uint8_t* const wb =
+                mx_run_ptr(entry(cls ? w1 : w0, m.wstep[cls], e / 2)) + (long)col0 * m.wrow[cls];
+            const uint8_t* const sb =
+                mx_run_ptr(entry(cls ? s1 : s0, m.sstep[cls], e / 2)) + (long)col0 * m.srow[cls];
+            for (int r = off0 + mx_run_u(s_lo[i]); r < r1; r += 4) {
+#define MX_RUN(NR) mx_run_rows<NR>(a, as, wb, sb, sorted, r, col0, cols, cls, y, m)
+                const int nr = min(4, r1 - r);
+                if (nr == 1) MX_RUN(1);
+                else if (nr == 2) MX_RUN(2);
+                else if (nr == 3) MX_RUN(3);
+                else MX_RUN(4);
+#undef MX_RUN
+            }
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 int table(const RadTensor* t, uint32_t dtype, int bits, long experts, long n, long k, long* step,
           int* row) {
     if (!t || !t->data || t->rank != 3 || t->dtype != dtype || t->shape[0] < experts ||
@@ -2888,6 +3108,18 @@ int body(const RadArgs* a, RadStream stream) {
     }
     if (ag32_fast && m.T < p64_min_T && kk[0] % 128 == 0) {
         const long rows = std::min<long>(m.experts, m.T) + tail_row;
+        /* About one row an expert (a decode or verify step) at K = 2048: the run form. */
+        if (kk[0] == 2048 && m.N <= 1024 && m.N % 2 == 0 && m.sorted_a && m.parts == 1 &&
+            m.T <= m.experts && m.T <= INT16_MAX)
+            return decode_chain
+                       ? R4D_EMIT(stream, (moe_mxfp4_run_kernel<r4dchain>), dim3(48), dim3(256), 0,
+                                  (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
+                                  s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
+                                  (const int*)off->data, (uint16_t*)y->data, m)
+                       : R4D_EMIT(stream, (moe_mxfp4_run_kernel<R4dUnchained>), dim3(96), dim3(256),
+                                  0, (const uint8_t*)aq->data, (const float*)as->data, w[0]->data,
+                                  s[0]->data, w[1]->data, s[1]->data, (const int*)sorted->data,
+                                  (const int*)off->data, (uint16_t*)y->data, m);
         if (m.N <= 1024 && kk[0] >= 2048 && kk[0] % 256 == 0) {
             const long gx = ((long)m.N + 15) / 16;
             const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);
