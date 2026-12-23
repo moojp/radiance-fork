@@ -1155,4 +1155,22 @@ TEST(h3_continuation_passes_issue_and_lint_cleanly) {
     CHECK_LINT(builder, &r_cond, &r_s0, &r_s1);
 }
 
+/* A window size cap can leave a long video as two windows of kMinChunks, which then overlap by more
+ * than kLongOverlapChunks: the continuation buffers hold the longest such overlap. */
+TEST(h3_continuation_buffers_hold_two_minimum_windows_overlap) {
+    using namespace minimaxh3;
+    auto meta = h3_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    auto ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    const auto& model = g_model[rad_build_slot(&ctx)];
+    for (int64_t total = kMinChunks + 1; total <= 2 * kMinChunks - kLongOverlapChunks; ++total) {
+        const int64_t ov = 2 * kMinChunks - total;
+        CHECK(model.contMaxV >= max_lat_frames(ov) * (model.max_area / (kMult * kMult)));
+        CHECK(model.contMaxA >= kAudioCh * max_audio(ov));
+    }
+}
+
 RAD_TEST_MAIN()

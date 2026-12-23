@@ -162,7 +162,9 @@ enum { kMaxSteps = 64, kDefSteps = 50 };
  * and a decode pass reads 7 latent frames from 5 c. 5 to 15 seconds: 7 to 20 chunks. */
 enum { kFps = 24, kFpc = 17, kFtail = 5, kLpc = 5, kLtail = 2, kDecLat = 7 };
 enum { kMinChunks = 7, kMaxChunks = 20, kDefChunks = 7, kMaxLongChunks = 85,
-       kLongOverlapChunks = 2, kContMaxOvChunks = 3 };
+       kLongOverlapChunks = 2,
+       /* Two windows of kMinChunks over one chunk more than a window holds overlap by this. */
+       kContMaxOvChunks = kMinChunks - 1 };
 /* Space: 16 pixels a latent, 2 x 2 latents a patch; sides multiples of 32 from 256, at most the
  * 1344 x 768 canvas's area, 4:1 at most. */
 enum { kScale = 16, kPatch = 2, kMult = 32, kMinSide = 256, kMaxAspect = 4 };
