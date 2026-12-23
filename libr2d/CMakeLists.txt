@@ -40,6 +40,7 @@ set(R2D_HIP_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_i8.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_iqr.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_w4nl.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_mxfp4.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_moe_ggml.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_attn_paged.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/r2d_attn_dense.hip
