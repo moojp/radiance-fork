@@ -773,7 +773,7 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
     size_t before = errors_.size();
     int w_req = 0, w_max = 0, n_tab = 0;
     for (int i = 0; sc->operands && i < sc->n_operands; ++i) {
-        if (sc->operands[i].role == RAD_OPD_WTAB) { ++n_tab; continue; }
+        if (rad_opd_is_wtab(sc->operands[i].role)) { ++n_tab; continue; }
         if (sc->operands[i].role != RAD_OPD_WEIGHT) continue;
         ++w_max;
         if (!sc->operands[i].optional) ++w_req;
@@ -829,7 +829,7 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
         int wi = 0, ti = 0;
         for (int k = 0; sc->operands && k < sc->n_operands && wi < n_w; ++k) {
             const int role = sc->operands[k].role;
-            if (role == RAD_OPD_WTAB) {
+            if (rad_opd_is_wtab(role)) {
                 const int run = per_tab + (ti++ < tab_extra ? 1 : 0);
                 for (int j = 0; j < run && wi < n_w; ++j) oi.weight_opd[(size_t)wi++] = k;
             } else if (role == RAD_OPD_WEIGHT) {

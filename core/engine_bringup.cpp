@@ -70,7 +70,6 @@
 
 namespace rad {
 
-
 /* ================================================================== the miss report */
 /* What did not resolve, in three classes reported differently:
  *

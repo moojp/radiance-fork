@@ -117,14 +117,14 @@ bool describe(Registry& reg, const std::string& op, const Geometry& g, uint64_t 
         d.idx_history = sh[k].idx_history;
         d.idx_max = sh[k].idx_max;
         d.idx_const = sh[k].idx_const;
-        if ((d.role == RAD_OPD_WEIGHT || d.role == RAD_OPD_WTAB) && !d.absent) {
+        if ((d.role == RAD_OPD_WEIGHT || rad_opd_is_wtab(d.role)) && !d.absent) {
             /* A plain weight, one plane, as a container stores a norm's gain; a table records one
              * expert's (kf_draw_table). */
             d.has_enc = true;
             d.enc = rad_enc_plain(d.dtype);
             d.sel = { 0 };
             d.sel_rows = { 1 };
-            d.sel_cols = { d.role == RAD_OPD_WTAB ? rad_numel(d.shape) / d.shape[0]
+            d.sel_cols = { rad_opd_is_wtab(d.role) ? rad_numel(d.shape) / d.shape[0]
                                                   : rad_numel(d.shape) };
         }
         c->opd.push_back(d);

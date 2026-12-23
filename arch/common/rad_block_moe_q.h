@@ -230,6 +230,10 @@ struct MoeQ {
         /* With `swiglu_limit`: the clamped product and its quantiser as one launch
          * (GateQuant::fuse_clamped), for the routed and the shared arm. */
         int     swiglu_quant = 0;
+        /* The same fusion selected only for rotated-int8 consumers.  Kept separate from
+         * `swiglu_quant` so a model can enable the i8 device row without opting into the
+         * E4M3 clamped-quantiser row. */
+        int     swiglu_quant_i8 = 0;
         /* A shared arm without its sigmoid gate: the gate plane is filled with 1. */
         int     shared_ungated = 0;
         /* The caller may fill the ungated arm's ones plane once for the whole step, rather than
@@ -529,6 +533,11 @@ struct MoeQ {
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
     rad_op op_gu = 0, op_gu_gated = 0, op_gu_relu2_fp8 = 0, op_dn = 0, op_gather = 0;
+    /* One decode launch over all consecutive IQR rate cohorts of a projection (libr3d).  The
+     * pointer table is the ordinary declaration-order run and the multi rows name the first
+     * weight and scale handles of its two halves. Zero disables. */
+    rad_op op_gu_multi = 0, op_dn_multi = 0;
+    rad_weight multi_gu_w = 0, multi_gu_s = 0, multi_dn_w = 0, multi_dn_s = 0;
     /* The routed arm's activations are int8: rotated codes with an f32 scale per (row, group),
      * which the grouped GEMMs meet with the iu8 WMMA (the `a8i8` and `i8a8h` dtypes). The
      * architecture asks for it by feeding `Wire::eff` int8 (ActQ::q8_fed with q8_rot); int8
@@ -899,6 +908,28 @@ inline int MoeQ::rate_groups(RadBuilder* b, Names& nm, int l, int64_t n, std::ve
         (*group)[(size_t)e] = (int)cohort_of(ex_gu, ex_dn, s[0], s[1]);
     }
     return RAD_OK;
+}
+
+/* The form the RDNA3 multi-cohort row reads: code width | state bits << 8 | run log2 << 16.
+ * The row builds only the IQR-V4 forms its fused decode path instantiates. */
+inline uint32_t moe_iqr_multi_form(const RadEncoding& enc) {
+    if (!rad_enc_is(&enc, "trellis")) return 0;
+    const RadEncPlane* codes = rad_enc_plane(&enc, "codes");
+    const RadEncPlane* trellis = rad_enc_plane(&enc, "trellis");
+    const RadEncPlane* mad = rad_enc_plane(&enc, "trellis.mad");
+    if (!codes || !trellis || !mad) return 0;
+    const int bits = rad_dtype_bits(codes->dtype);
+    auto log2_exact = [](int64_t v) {
+        if (v <= 0 || (v & (v - 1))) return -1;
+        int l = 0;
+        while (v > 1) { v >>= 1; ++l; }
+        return l;
+    };
+    const int L = log2_exact(trellis->extent[0]);
+    const int lrun = log2_exact(trellis->block[0]);
+    const bool form = (bits == 2 && L == 15) || ((bits == 3 || bits == 4) && L == 16);
+    if (!form || lrun < 4 || lrun > 12) return 0;
+    return (uint32_t)bits | (uint32_t)L << 8 | (uint32_t)lrun << 16;
 }
 
 /* Fills `src` with whether the checkpoint stores a layer's experts stacked
@@ -2090,6 +2121,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * which takes the codes alone (no bf16 product is written), so the gated quantiser resolves to
      * the rotated op at no extra launch. */
     gq_exp.fuse_clamped = c.swiglu_quant != 0;
+    gq_exp.fuse_clamped_i8 = c.swiglu_quant_i8 != 0;
     /* Gate_up and down are separate GEMMs. A trellis gate uses int8 input while a codebook (W5NL,
      * W6NL) down reads rotated E4M3: select the latter pair only for the gated intermediate. */
     ActQ down_eff = w.eff;
@@ -2219,6 +2251,98 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         co.op[1] = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
+    /* A multi-rate IQR layer otherwise issues one GEMM pair per cohort.  In the R3D decode band
+     * one launch can hold every cohort: its pointer table is the ordinary declaration-order run,
+     * and the kernel walks the two class tables of each cohort in turn.  This is optional on both
+     * sides -- another backend, a prefill step, or a shape the row cannot describe keeps the
+     * existing per-cohort pair. */
+    op_gu_multi = op_dn_multi = 0;
+    multi_gu_w = multi_gu_s = multi_dn_w = multi_dn_s = 0;
+    {
+        const char* off_env = std::getenv("RADIANCE_R3D_IQR_MULTI");
+        const bool enabled = !off_env || std::strcmp(off_env, "0") != 0;
+        const bool same_width = !split && ncls == 2 && cohorts.size() >= 2 &&
+                                cohorts.size() <= 4 && !c.cyclic6 && prot.empty() &&
+                                n_reg == ne && n_reg > 0 && n_reg <= 512;
+        bool ok = enabled && same_width && !act_bf16() && !c.calib && !c.calib_exp_hook.fn &&
+                  rad_op_declared(b, "moe_gemm_q_iqr_multi");
+        std::vector<uint32_t> fgu(cohorts.size(), 0), fdn(cohorts.size(), 0);
+        std::vector<uint32_t> cn(cohorts.size(), 0);
+        if (ok) {
+            for (const int64_t w : wq) if (w != wq[0]) ok = false;
+            for (size_t qt = 0; qt < cohorts.size(); ++qt) {
+                const Cohort& co = cohorts[qt];
+                if (co.len <= 0 || (co.len & 1) || co.w_local ||
+                    co.s[0].f != 11 || co.s[1].f != 11) {
+                    ok = false;
+                    break;
+                }
+                fgu[qt] = moe_iqr_multi_form(co.s[0].enc);
+                fdn[qt] = moe_iqr_multi_form(co.s[1].enc);
+                if (!fgu[qt] || !fdn[qt]) { ok = false; break; }
+                cn[qt] = (uint32_t)co.len;
+            }
+        }
+        auto first_handle = [](const std::vector<rad_weight>& v) {
+            rad_weight lo = 0;
+            for (const rad_weight h : v)
+                if (h && (!lo || h < lo)) lo = h;
+            return lo;
+        };
+        auto one_run = [&](const std::vector<rad_weight>& v, rad_weight lo) {
+            if (!lo || (int64_t)v.size() != n_reg) return false;
+            std::vector<uint8_t> seen((size_t)n_reg, 0);
+            for (const rad_weight h : v) {
+                if (!h || h < lo || (int64_t)(h - lo) >= n_reg) return false;
+                const int64_t at = (int64_t)(h - lo);
+                if (seen[(size_t)at]) return false;
+                seen[(size_t)at] = 1;
+            }
+            return true;
+        };
+        if (ok) {
+            multi_gu_w = first_handle(w_gu);
+            multi_gu_s = first_handle(w_gus);
+            multi_dn_w = first_handle(w_dn);
+            multi_dn_s = first_handle(w_dns);
+            ok = one_run(w_gu, multi_gu_w) && one_run(w_gus, multi_gu_s) &&
+                 one_run(w_dn, multi_dn_w) && one_run(w_dns, multi_dn_s);
+        }
+        auto decl_multi = [&](const char* order, int64_t N, int64_t K, int64_t parts,
+                              int64_t a_group, rad_weight fw, rad_weight fs,
+                              const std::vector<uint32_t>& forms) -> rad_op {
+            std::vector<rad_weight> tab;
+            tab.reserve((size_t)(2 * n_reg));
+            for (int64_t i = 0; i < n_reg; ++i) tab.push_back((rad_weight)(fw + i));
+            for (int64_t i = 0; i < n_reg; ++i) tab.push_back((rad_weight)(fs + i));
+            const RadParam pm[] = {
+                RAD_RANGE("M", 1, c.rows), RAD_INT("N", N), RAD_INT("K", K),
+                RAD_INT("n_expert", n_reg), RAD_INT("top_k", c.top_k),
+                RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("a_order", order),
+                RAD_STR("dtype", "i8a8h"), RAD_INT("parts", parts),
+                RAD_INT("a_group", a_group), RAD_INT("n_cohorts", (int64_t)cohorts.size()),
+                RAD_INT("c0_n", cn[0]), RAD_INT("c0_f", forms[0]),
+                RAD_INT("c1_n", cn[1]), RAD_INT("c1_f", forms[1]),
+                RAD_INT("c2_n", cn.size() > 2 ? cn[2] : 0u),
+                RAD_INT("c2_f", forms.size() > 2 ? forms[2] : 0u),
+                RAD_INT("c3_n", cn.size() > 3 ? cn[3] : 0u),
+                RAD_INT("c3_f", forms.size() > 3 ? forms[3] : 0u),
+            };
+            return rad_decl_op_optional(b, "moe_gemm_q_iqr_multi", pm,
+                                        (int)(sizeof pm / sizeof *pm), tab.data(),
+                                        (int)tab.size());
+        };
+        if (ok) {
+            const rad_op hg = decl_multi("token", gu * wq[0], g.n_embd, gu, gin_g,
+                                         multi_gu_w, multi_gu_s, fgu);
+            if (hg)
+                op_gu_multi = rw(b, hg, {gin_q, gin_s, w.sorted, w.eoff}, {w.egu});
+            const rad_op hd = decl_multi("sorted", g.n_embd, wq[0], 1, dn_g,
+                                         multi_dn_w, multi_dn_s, fdn);
+            if (hd)
+                op_dn_multi = rw(b, hd, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
+        }
+    }
     /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to
      * expert slots: each container expert unit has a fixed size and these are four times larger, so
      * they are static and resident with the router. One run per projection, a table of
@@ -2467,6 +2591,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                         c.shared_lo, c.shared_hi));
         /* An int8 down projection fed the int8 pair reads no bf16 plane, so none is written. */
         gq_sh.fuse_clamped = c.swiglu_quant != 0;
+        gq_sh.fuse_clamped_i8 = c.swiglu_quant_i8 != 0;
         /* The shared arm's product (`shared_situ`): the capped SiTU is the bf16 plane
          * alone, so an int8 pair fed by something else has no codes the product would write. */
         const char* const sact = (c.situ || c.shared_situ) ? "situ" : "silu";
@@ -2975,6 +3100,26 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !split_on &&
                                   !op_gu_bias;
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
+    /* The fused IQR row serves exactly libr3d's decode band.  A small cohort that would have used
+     * the run-map grid keeps that arithmetic in the fused row only when both grids select the
+     * same whole-K wave layout; a K-split decode launch would round differently, so leave it to
+     * the ordinary cohort rows.  Outside the band, a cut, or a CPU tail, the ordinary rows remain
+     * authoritative. */
+    const int64_t slots = rows * k;
+    auto multi_exact = [&](int64_t N, int64_t K) {
+        if ((int64_t)2 * slots > (int64_t)3 * n_reg) return false;
+        bool all_decode = true;
+        for (const Cohort& co : cohorts)
+            all_decode = all_decode && (int64_t)2 * slots <= (int64_t)3 * co.len;
+        if (all_decode) return true;
+        const bool wide_k = K / 128 >= 8 && (slots < 20 || (N / 16) % 4);
+        return !wide_k;
+    };
+    const int64_t gu_parts = c.ungated ? 1 : 2;
+    const bool gu_multi_exact =
+        op_gu_multi && multi_exact(gu_parts * c.n_ff_exp, g.n_embd);
+    const bool dn_multi_exact = op_dn_multi && multi_exact(g.n_embd, c.n_ff_exp);
+    const bool use_gu_multi = gu_multi_exact && !ct_posted && !split_on && !use_gu_fused;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
@@ -2987,6 +3132,13 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             RAD_WTAB(w_gu[first_local], n_local), RAD_WTAB(w_gus[first_local], n_local),
             brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1), brows(w.egu, rows * k), sp };
         rad_issue(c_, op_gu, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
+    } else if (use_gu_multi) {
+        const RadOperand o_[] = {
+            brow_slice(gin_q, r0, rows, g.n_embd),
+            brow_slice(gin_s, r0, rows, g.n_embd / gin_g),
+            RAD_WTAB(multi_gu_w, n_reg), RAD_WTAB(multi_gu_s, n_reg),
+            brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1), brows(w.egu, rows * k) };
+        rad_issue(c_, op_gu_multi, o_, (int)(sizeof o_ / sizeof *o_), rows);
     } else if (use_gu_fused) {
         for (const Cohort& co : cohorts) {
             const int64_t b = co.base;
@@ -3037,6 +3189,13 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             RAD_WTAB(w_dn[first_local], n_local), RAD_WTAB(w_dns[first_local], n_local),
             brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1), brows(w.edn, rows * k), sp };
         rad_issue(c_, op_dn, o_, (int)(sizeof o_ / sizeof *o_) - (split_on ? 0 : 1), rows);
+    }
+    else if (dn_multi_exact && !split_on) {
+        const RadOperand o_[] = {
+            brows(gq_exp.a.cq(), rows * k), brows(gq_exp.a.cs(), rows * k),
+            RAD_WTAB(multi_dn_w, n_reg), RAD_WTAB(multi_dn_s, n_reg),
+            brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1), brows(w.edn, rows * k) };
+        rad_issue(c_, op_dn_multi, o_, (int)(sizeof o_ / sizeof *o_), rows);
     }
     else
         /* As gate_up: their rows are disjoint and issued in order, so each writes its own and

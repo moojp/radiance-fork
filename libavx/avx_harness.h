@@ -297,7 +297,7 @@ static inline void h_draw(std::vector<Opd>& o, size_t k, int64_t M, uint64_t see
     if (n <= 0 || d.absent) return;
     /* A weight table (a MoE layer's experts) is described stacked, [n_expert, ...], and drawn as
      * any weight; left undrawn, every expert would be zeros and the product would compare zeros. */
-    const bool weight = d.role == RAD_OPD_WEIGHT || d.role == RAD_OPD_WTAB;
+    const bool weight = d.role == RAD_OPD_WEIGHT || rad_opd_is_wtab(d.role);
     if (d.role != RAD_OPD_IN && d.role != RAD_OPD_INOUT && !weight) return;
 
     std::vector<float> tmp((size_t)n, 0.0f);

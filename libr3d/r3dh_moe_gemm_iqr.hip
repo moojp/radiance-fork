@@ -128,6 +128,16 @@ struct IqrCls {
     uint32_t fc, pad_;   /* its rows a part: n / parts */
 };
 
+/* Up to four consecutive rate cohorts in one launch.  The pointer tables hold every expert in
+ * declaration order (each cohort's class 0 then class 1, as the per-cohort rows lay them out);
+ * form is bits | L << 8 | lrun << 16. */
+struct IqrMulti {
+    const void* const* w;
+    const void* const* s;
+    uint32_t n, k, fc, n_expert, ncoh;
+    uint32_t base[4], len[4], form[4];
+};
+
 /* Routed slot f's token, f / top_k, by the launch's reciprocal `inv_k` (0: top_k is 1): the high
  * half of f * (2^32 / top_k + 1) is the quotient for every f below 2^32 / top_k, and a slot index
  * is far below that. One multiply where a division is thirty instructions a lane. */
@@ -246,52 +256,51 @@ __device__ __forceinline__ void dot_run(const Ctx& c, uint32_t rt, uint32_t kph,
 /* KW waves across a tile's K, RTB tiles a block: a wide-K projection (gate_up) takes four waves a
  * tile, a narrow one (down, two or three 128-K blocks a rank) one wave a tile and four tiles a
  * block. MAP: the run-map grid, whose block serves NT token tiles of its run. */
-#define R3DH_MOEIQR_PARAMS                                                                         \
-    const int8_t* __restrict__ X, const float* __restrict__ XS, const IqrCls c_0,                 \
-    const IqrCls c_1, const IqrCls c_2, const IqrCls c_3, const int32_t* __restrict__ sorted,     \
-    const int32_t* __restrict__ off, uint16_t* __restrict__ Y, const uint32_t* __restrict__ map,  \
-    uint32_t T, uint32_t fy, uint32_t n_expert, uint32_t inv_k, uint32_t x_ld, uint32_t xs_ld,    \
-    uint32_t y_ld, uint32_t mode, uint32_t run_tiles, uint32_t inv_ft
-template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW>
-__device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
-    using D = Dec<F>;
-    static_assert(D::MAD && F::SC == kRowF32 && F::LRB == 0,
-                  "the routed kernel reads a computed trellis under one f32 scale a row");
-    static_assert(NT == 1u || (MAP && KW == 1u),
-                  "several token tiles a block: the run map's grid, a wave a weight tile");
-    static_assert(TPW == 1u || KW == 1u, "several weight tiles a wave: a wave a tile's whole K");
+#define R3DH_MOEIQR_HEAD                                                                           \
+    const int8_t* __restrict__ X, const float* __restrict__ XS, const int32_t* __restrict__ sorted, \
+    const int32_t* __restrict__ off, uint16_t* __restrict__ Y, const uint32_t* __restrict__ map,    \
+    uint32_t T, uint32_t fy, uint32_t n_expert, uint32_t inv_k, uint32_t x_ld, uint32_t xs_ld,      \
+    uint32_t y_ld, uint32_t mode, uint32_t inv_ft
+#define R3DH_MOEIQR_RUN_HEAD                                                                       \
+    const int8_t* __restrict__ X, const float* __restrict__ XS, const int32_t* __restrict__ sorted, \
+    uint16_t* __restrict__ Y, uint32_t fy, uint32_t inv_k, uint32_t x_ld, uint32_t xs_ld,           \
+    uint32_t y_ld, uint32_t mode, uint32_t inv_ft
+#define R3DH_MOEIQR_PARAMS const IqrCls c_0, const IqrCls c_1, const IqrCls c_2, const IqrCls c_3, \
+                           uint32_t run_tiles, R3DH_MOEIQR_HEAD
+#define R3DH_MOEIQR_RUN_PARAMS const IqrCls c_0, const IqrCls c_1, const IqrCls c_2,               \
+                               const IqrCls c_3, uint32_t run_tiles, uint32_t force_tile,             \
+                               uint32_t e, uint32_t rs, uint32_t re, R3DH_MOEIQR_RUN_HEAD
+#define R3DH_MOEIQR_MULTI_PARAMS const IqrMulti m, R3DH_MOEIQR_HEAD
+
+/* Find the (tile, run) this block owns from the sorted cumulative offsets, zeroing the one tail
+ * block when it owns no run. */
+template <uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW>
+__device__ __forceinline__ bool moe_iqr_find_run(
+    const int32_t* __restrict__ off, uint16_t* __restrict__ Y,
+    const uint32_t* __restrict__ map, uint32_t T, uint32_t y_ld, uint32_t n_expert,
+    uint32_t& e, uint32_t& rs, uint32_t& re) {
     constexpr uint32_t NW = KW * RTB, NTHR = NW * kWave, kCols = RTB * TPW * 16u;
-    /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift, bit 3 the activation's scale per 256 of
-     * K, bits 8+ `parts` (r4d_moe.hip's). */
-    const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, ash = (mode >> 3) & 1u;
-    const uint32_t parts = mode >> 8;
-    /* the waves' transpose tiles, then their partials (8 x 32 floats a wave, in its own tile) */
-    __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
-    static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
     __shared__ uint32_t s_sel[4];
-    auto red = [&](uint32_t w) { return (float*)(s_tr + w * kTrBytes); };
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
     const uint32_t ycol0 = blockIdx.y * kCols;
-    /* Rows [ra, rb) of the block's columns, zeroed: dropped slots, which no run owns. */
     auto zero_rows = [&](uint32_t ra, uint32_t rb) {
         for (uint32_t x = tid; x < (rb - ra) * kCols; x += NTHR)
             Y[(size_t)(ra + x / kCols) * y_ld + ycol0 + x % kCols] = 0;
     };
 
-    /* ---- the block's run: expert e, sorted rows [rs, re). */
-    uint32_t e, rs, re;
     if constexpr (MAP) {
-        if (blockIdx.x >= map[0]) return;
+        if (blockIdx.x >= map[0]) return false;
         e = map[1 + 2 * blockIdx.x];
         rs = map[2 + 2 * blockIdx.x];
         if (e == kTail) {
             zero_rows(rs, rs + kRows * NT < T ? rs + kRows * NT : T);
-            return;
+            return false;
         }
         const uint32_t oe = (uint32_t)off[e + 1];
         re = oe < T ? oe : T;
         if (re > rs + kRows * NT) re = rs + kRows * NT;
+        return true;
     } else {
         /* The (tile, run) grid. The block's first wave finds the run and the others take it from
          * LDS after one barrier: each of its lanes holds kMaxExpert / 32 consecutive experts'
@@ -303,7 +312,7 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
         constexpr uint32_t NPT = kMaxExpert / kWave;
         static_assert(kMaxExpert % kWave == 0 && NPT <= 16, "a lane's experts in one mask");
         const uint32_t r0 = (blockIdx.x / kRows) * kRows, jrun = blockIdx.x % kRows;
-        if (r0 >= T) return;
+        if (r0 >= T) return false;
         const uint32_t rN = r0 + kRows < T ? r0 + kRows : T;
         if (wave == 0u) {
             uint32_t cv[NPT + 1];
@@ -342,11 +351,33 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
         /* The tile's dropped slots, by one of its blocks. */
         const uint32_t live = (uint32_t)off[n_expert];
         if (jrun == 0 && live < rN) zero_rows(r0 > live ? r0 : live, rN);
-        if (jrun >= s_sel[3]) return;
+        if (jrun >= s_sel[3]) return false;
         e = s_sel[0];
         rs = s_sel[1];
         re = s_sel[2];
+        return true;
     }
+}
+
+template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TPW>
+__device__ __forceinline__ void moe_iqr_run_body(R3DH_MOEIQR_RUN_PARAMS) {
+    using D = Dec<F>;
+    static_assert(D::MAD && F::SC == kRowF32 && F::LRB == 0,
+                  "the routed kernel reads a computed trellis under one f32 scale a row");
+    static_assert(NT == 1u || (MAP && KW == 1u),
+                  "several token tiles a block: the run map's grid, a wave a weight tile");
+    static_assert(TPW == 1u || KW == 1u, "several weight tiles a wave: a wave a tile's whole K");
+    constexpr uint32_t NW = KW * RTB;
+    /* `mode`: bit 0 `a_sorted`, bits 1-2 the class shift, bit 3 the activation's scale per 256 of
+     * K, bits 8+ `parts` (r4d_moe.hip's). */
+    const uint32_t a_sorted = mode & 1u, cshift = (mode >> 1) & 3u, ash = (mode >> 3) & 1u;
+    /* the waves' transpose tiles, then their partials (8 x 32 floats a wave, in its own tile) */
+    __shared__ __attribute__((aligned(16))) uint8_t s_tr[NW * kTrBytes];
+    static_assert(8u * kWave * 4u <= kTrBytes, "a wave's partials in its transpose tile");
+    auto red = [&](uint32_t w) { return (float*)(s_tr + w * kTrBytes); };
+    const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1);
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+
     /* The run is the block's: in scalar registers, and with it the expert's buffers. */
     e = __builtin_amdgcn_readfirstlane(e);
     rs = __builtin_amdgcn_readfirstlane(rs);
@@ -377,7 +408,7 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
      * Token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
      * column's sorted row, the run's last row past the run (those columns are not stored).
      * gate_up gathers the token's row, down reads the sorted row. */
-    const bool dot = !MAP && nrows <= kDotRows;
+    const bool dot = !MAP && !force_tile && nrows <= kDotRows;
     const uint32_t col = lane & 15u;
     const int8_t* drow[kDotRows];
     const float* dsr[kDotRows];
@@ -407,6 +438,12 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
             okr[j] = a_sorted || f >= 0;
         }
     }
+
+    /* The computed trellis coefficients are wave-invariant for this expert.  RDNA4 hoists them
+     * out of the K loop and streams each row into its packed dword without a 64-state array. */
+    uint32_t mad_A = 0u, mad_Bc = 0u;
+    if constexpr (D::TR && D::MAD && F::LRB == 0)
+        D::mad_ab(c, mad_A, mad_Bc);
 
     /* ---- one weight tile of the wave: `ty` among the block's column tiles. */
     auto tile = [&](const uint32_t ty) {
@@ -469,7 +506,10 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
                 bload(0u, kb + KW, bn);
             }
             uint32_t w[16];
-            D::rows(cur, c, 1.0f, w);
+            if constexpr (D::TR && D::MAD && F::LRB == 0)
+                D::rows_mad(cur, mad_A, mad_Bc, w);
+            else
+                D::rows(cur, c, 1.0f, w);
             /* the unit through the wave's LDS tile: row q's four bytes of each lane, then each
              * lane's row (lane & 15), sixteen bytes a k step (gfx11's A fragment) */
             uint8_t* const trw = s_tr + wave * kTrBytes;
@@ -567,12 +607,58 @@ template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TP
 __global__ __launch_bounds__(KW * RTB * kWave)
 void moe_iqr_kernel(R3DH_MOEIQR_PARAMS) {
     if (CH::on) r3dh_chain_wait();
-    moe_iqr_body<F, KW, RTB, MAP, NT, TPW>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy,
-                                           n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles,
-                                           inv_ft);
+    uint32_t e = 0, rs = 0, re = 0;
+    if (!moe_iqr_find_run<KW, RTB, MAP, NT, TPW>(off, Y, map, T, y_ld, n_expert, e, rs, re)) {
+        if (CH::on) r3dh_chain_done();
+        return;
+    }
+    moe_iqr_run_body<F, KW, RTB, MAP, NT, TPW>(c_0, c_1, c_2, c_3, run_tiles, 0u, e, rs, re, X,
+                                               XS, sorted, Y, fy, inv_k, x_ld, xs_ld, y_ld, mode,
+                                               inv_ft);
     if (CH::on) r3dh_chain_done();
 }
+
+/* Decode-only multi-form launch. The full expert offsets select one run per block; its cohort then
+ * seeds the same shared IQR body from the declaration-order pointer tables. */
+template <uint32_t KW, uint32_t RTB, uint32_t NT, uint32_t TPW, class CH>
+__global__ __launch_bounds__(KW * RTB * kWave)
+void moe_iqr_multi_decode_kernel(R3DH_MOEIQR_MULTI_PARAMS) {
+    if (CH::on) r3dh_chain_wait();
+    uint32_t e = 0, rs = 0, re = 0;
+    if (!moe_iqr_find_run<KW, RTB, false, NT, TPW>(off, Y, nullptr, T, y_ld, m.n_expert, e, rs,
+                                                   re)) {
+        if (CH::on) r3dh_chain_done();
+        return;
+    }
+    uint32_t q = 0;
+    for (uint32_t i = 1; i < m.ncoh; ++i)
+        if (e >= m.base[i]) q = i;
+    const IqrCls ce{ m.w + m.base[q], m.s + m.base[q], m.n, m.k, m.fc, 0 };
+    const IqrCls co{ m.w + m.base[q] + (m.len[q] >> 1),
+                     m.s + m.base[q] + (m.len[q] >> 1), m.n, m.k, m.fc, 0 };
+    const uint32_t e_local = e - m.base[q];
+    const uint32_t form = m.form[q];
+    const uint32_t fb = form & 0xffu, fL = (form >> 8) & 0xffu;
+    const uint32_t lrun = (form >> 16) & 0xffu;
+    const uint32_t run_tiles = 1u << (lrun - 4u);
+    /* A cohort small relative to the step would have taken the run-map grid on its own.  Its
+     * rows use the tile path there even for a one-row run; the fused row reproduces that without
+     * a second map, because a narrow-K decode block and a map block have the same wave layout. */
+    const bool cohort_map = (uint64_t)2u * T > (uint64_t)3u * m.len[q];
+#define R3DH_MOEIQR_MULTI_CASE(bb, ll)                                                             \
+    if (fb == (bb) && fL == (ll))                                                                  \
+        moe_iqr_run_body<FormT<kTrellisMad, bb, 0, ll, 0, kRowF32>, KW, RTB, false, NT, TPW>(       \
+            ce, co, ce, ce, run_tiles, cohort_map, e_local, rs, re, X, XS, sorted, Y, fy, inv_k,  \
+            x_ld, xs_ld, y_ld, mode, inv_ft);
+    R3DH_MOEIQR_MULTI_CASE(2u, 15u)
+    R3DH_MOEIQR_MULTI_CASE(3u, 16u)
+    R3DH_MOEIQR_MULTI_CASE(4u, 16u)
+#undef R3DH_MOEIQR_MULTI_CASE
+    if (CH::on) r3dh_chain_done();
+}
+#undef R3DH_MOEIQR_RUN_PARAMS
 #undef R3DH_MOEIQR_PARAMS
+#undef R3DH_MOEIQR_MULTI_PARAMS
 
 /* Token tiles a block of the run map's grid: a run of up to 64 rows decodes its expert once. */
 constexpr uint32_t kMapTiles = 4;
@@ -596,6 +682,7 @@ struct Launch {
     const int8_t* x;
     const float* xs;
     IqrCls c[4];
+    IqrMulti multi;
     const int32_t *sorted, *off;
     uint16_t* y;
     uint32_t* map;
@@ -609,10 +696,10 @@ int launch_form(const Launch& g, RadStream stream) {
     int rc;
 #define R3DH_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, ch_)                                             \
     rc = R3DH_EMIT(stream, (moe_iqr_kernel<F, kw_, rtb_, map_, nt_, tpw_, ch_>),                   \
-                  dim3(g.gx, g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.x, g.xs,  \
-                  g.c[0], g.c[1], g.c[2], g.c[3], g.sorted, g.off, g.y, (const uint32_t*)g.map,   \
-                  g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode, \
-                  g.run_tiles, g.inv_ft)
+                  dim3(g.gx, g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0,             \
+                  g.c[0], g.c[1], g.c[2], g.c[3], g.run_tiles, g.x, g.xs, g.sorted, g.off, g.y,    \
+                  (const uint32_t*)g.map, g.T, g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld,   \
+                  g.xs_ld, g.y_ld, g.mode, g.inv_ft)
 #define R3DH_MOEIQR_GO(kw_, rtb_, map_, nt_, tpw_)                                                \
     do { if (g.chain) R3DH_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, r4dchain);                        \
          else         R3DH_MOEIQR_E(kw_, rtb_, map_, nt_, tpw_, HaloUnchained); } while (0)
@@ -630,6 +717,29 @@ int launch_form(const Launch& g, RadStream stream) {
     else                           R3DH_MOEIQR_GO(1u, 4u, false, 1u, 2u);
 #undef R3DH_MOEIQR_GO
 #undef R3DH_MOEIQR_E
+    return rc;
+}
+
+/* The decode-band launch for one op carrying consecutive IQR cohorts of different forms. */
+int launch_multi(const Launch& g, RadStream stream) {
+    int rc = RAD_E_UNSUPPORTED;
+#define R3DH_MOEIQR_MULTI_E(kw_, rtb_, nt_, tpw_, ch_)                                             \
+    rc = R3DH_EMIT(stream, (moe_iqr_multi_decode_kernel<kw_, rtb_, nt_, tpw_, ch_>),               \
+                   dim3(g.gx, g.N / (16u * rtb_ * tpw_)), dim3(kw_ * rtb_ * kWave), 0, g.multi,    \
+                   g.x, g.xs, g.sorted, g.off, g.y, (const uint32_t*)g.map, g.T,                  \
+                   g.N / (g.mode >> 8), g.n_expert, g.inv_k, g.x_ld, g.xs_ld, g.y_ld, g.mode,     \
+                   g.inv_ft)
+#define R3DH_MOEIQR_MULTI_GO(kw_, rtb_, nt_, tpw_)                                                \
+    do { if (g.chain) R3DH_MOEIQR_MULTI_E(kw_, rtb_, nt_, tpw_, r4dchain);                        \
+         else         R3DH_MOEIQR_MULTI_E(kw_, rtb_, nt_, tpw_, HaloUnchained); } while (0)
+    const bool wide_k = g.nkb >= 8u && (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
+    const bool two = !wide_k && g.nkb < 8u && g.N % (16u * 8u) == 0u &&
+                     g.T >= kTwoTileMinRows && g.T <= kTwoTileMaxRows;
+    if (wide_k)      R3DH_MOEIQR_MULTI_GO(4u, 1u, 1u, 1u);
+    else if (!two)   R3DH_MOEIQR_MULTI_GO(1u, 4u, 1u, 1u);
+    else             R3DH_MOEIQR_MULTI_GO(1u, 4u, 1u, 2u);
+#undef R3DH_MOEIQR_MULTI_GO
+#undef R3DH_MOEIQR_MULTI_E
     return rc;
 }
 
@@ -754,7 +864,6 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
          * x % 16 of tile x / 16, and the last tile's slots end with its rows. */
         g.gx = (uint32_t)T;
         /* The band's one launch has a chained form; the run map's two launches stay plain. */
-        /* The band's one launch has a chained form; the run map's two launches stay plain. */
         g.chain = r3dh_geti_or(a, "chain", 0) != 0;
     } else {
         const long long cap = r3dh_moe_blockmap_cap(T, n_expert, kRows * kMapTiles);
@@ -778,6 +887,128 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
     return RAD_OK;
 }
 
+/* The fused decode-band row: one operation carries every consecutive IQR cohort, whose pointer
+ * tables are already one declaration-order run.  The host checks the same geometry the ordinary
+ * rows do; the caller uses this only when all cohorts share N, K, parts and even sizes. */
+int moe_iqr_multi_launch(const RadArgs* a, RadStream stream) {
+    const RadTensor* Aq     = r3dh_opt(a, 0);
+    const RadTensor* As     = r3dh_opt(a, 1);
+    const RadTensor* W      = r3dh_opt(a, 2);
+    const RadTensor* Ws     = r3dh_opt(a, 3);
+    const RadTensor* sorted = r3dh_opt(a, 4);
+    const RadTensor* off    = r3dh_opt(a, 5);
+    const RadTensor* Y      = r3dh_opt(a, 6);
+    if (!Aq || !As || !W || !Ws || !sorted || !off || !Y) return R3DH_NO(RAD_E_INVAL);
+    if (!Aq->data || !As->data || !W->data || !Ws->data || !sorted->data || !off->data || !Y->data)
+        return R3DH_NO(RAD_E_INVAL);
+    /* `split` is a prefill checkpoint cut; this row serves the one-launch decode band only. */
+    if (r3dh_opt(a, 7)) return R3DH_NO(RAD_E_UNSUPPORTED);
+
+    const long long nco = r3dh_geti_or(a, "n_cohorts", 0);
+    const long long N = r3dh_geti_or(a, "N", 0), K = r3dh_geti_or(a, "K", 0);
+    const long long parts = r3dh_geti_or(a, "parts", 1);
+    const long long n_expert = r3dh_geti_or(a, "n_expert", 0);
+    const long long top_k = r3dh_geti_or(a, "top_k", 0);
+    if (nco < 1 || nco > 4 || N <= 0 || K <= 0 || parts <= 0 || parts > 255 ||
+        n_expert <= 0 || n_expert > (long long)kMaxExpert || top_k <= 0)
+        return R3DH_NO(RAD_E_SHAPE);
+    if (r3dh_geti_or(a, "group", kBlock) != (long long)kBlock) return R3DH_NO(RAD_E_SHAPE);
+    const long long a_group = r3dh_geti_or(a, "a_group", kBlock);
+    if (a_group != (long long)kBlock && a_group != 2 * (long long)kBlock)
+        return R3DH_NO(RAD_E_UNSUPPORTED);
+    if (W->rank != 3 || Ws->rank != 3 || W->stride[0] != 0 || Ws->stride[0] != 0 ||
+        W->shape[0] != n_expert || Ws->shape[0] != n_expert)
+        return R3DH_NO(RAD_E_SHAPE);
+    if (!is_weight_dtype(W->dtype) || !is_scale_dtype(Ws->dtype)) return R3DH_NO(RAD_E_DTYPE);
+    const Form first = form(W->dtype & kWordMask);
+    if (first.kind != kTrellisMad || first.scale != kRowF32 || first.lrb != 0 || first.lrun < 4)
+        return R3DH_NO(RAD_E_DTYPE);
+
+    Launch g{};
+    IqrMulti& m = g.multi;
+    m.w = (const void* const*)W->data;
+    m.s = (const void* const*)Ws->data;
+    m.n = (uint32_t)N;
+    m.k = (uint32_t)K;
+    m.fc = (uint32_t)(N / parts);
+    m.n_expert = (uint32_t)n_expert;
+    m.ncoh = (uint32_t)nco;
+    static const char* const kCn[4] = { "c0_n", "c1_n", "c2_n", "c3_n" };
+    static const char* const kCf[4] = { "c0_f", "c1_f", "c2_f", "c3_f" };
+    uint32_t base = 0;
+    for (int q = 0; q < (int)nco; ++q) {
+        const long long cnt = r3dh_geti_or(a, kCn[q], 0);
+        const long long raw = r3dh_geti_or(a, kCf[q], 0);
+        if (cnt <= 0 || (cnt & 1) || raw <= 0 || base + cnt > n_expert) return R3DH_NO(RAD_E_SHAPE);
+        const uint32_t fb = (uint32_t)raw & 0xffu, fL = ((uint32_t)raw >> 8) & 0xffu;
+        const uint32_t lrun = ((uint32_t)raw >> 16) & 0xffu;
+        const bool ok = (fb == 2u && fL == 15u) || (fb == 3u && fL == 16u) ||
+                        (fb == 4u && fL == 16u);
+        if (!ok || lrun < 4 || lrun > 12) return R3DH_NO(RAD_E_DTYPE);
+        if (!moe_parts_fit(N, K, parts, 1ll << lrun, n_expert, top_k))
+            return R3DH_NO(RAD_E_SHAPE);
+        m.base[q] = base;
+        m.len[q] = (uint32_t)cnt;
+        m.form[q] = (uint32_t)raw;
+        base += (uint32_t)cnt;
+    }
+    if (base != (uint32_t)n_expert) return R3DH_NO(RAD_E_SHAPE);
+    if (Aq->dtype != RAD_I8 || As->dtype != RAD_F32 || Y->dtype != RAD_BF16 ||
+        sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
+        return R3DH_NO(RAD_E_DTYPE);
+
+    long long T = 0, M = 0, Ms = 0;
+    const long long y_ld = r3dh_rows_pitch(Y, N, &T);
+    if (y_ld < 0 || T <= 0) return R3DH_NO(RAD_E_STRIDE);
+    const long long a_ld = r3dh_rows_pitch(Aq, K, &M);
+    if (a_ld < 0 || M <= 0) return R3DH_NO(RAD_E_STRIDE);
+    const long long as_ld = r3dh_rows_pitch(As, K / a_group, &Ms);
+    if (as_ld < 0 || Ms < M) return R3DH_NO(RAD_E_STRIDE);
+    if (r3dh_numel(sorted) < T || r3dh_numel(off) < n_expert + 1) return R3DH_NO(RAD_E_SHAPE);
+    const char* ord = r3dh_gets(a, "a_order");
+    const bool a_sorted = ord && !std::strcmp(ord, "sorted");
+    if (ord && !a_sorted && std::strcmp(ord, "token")) return R3DH_NO(RAD_E_UNSUPPORTED);
+    if (M < (a_sorted ? T : (T + top_k - 1) / top_k)) return R3DH_NO(RAD_E_SHAPE);
+
+    g.nkb = (uint32_t)(K / kBlock);
+    if (!r3dh_moe_in_decode_band(T, n_expert)) return R3DH_NO(RAD_E_UNSUPPORTED);
+    if (((g.nkb < 8u && (N / 16) % 4) || (N / 16) % 4) || (N / parts) % 16)
+        return R3DH_NO(RAD_E_SHAPE);
+    if (K % a_group || (parts > 1 && N / parts < 32)) return R3DH_NO(RAD_E_SHAPE);
+    g.x = (const int8_t*)Aq->data;
+    g.xs = (const float*)As->data;
+    g.sorted = (const int32_t*)sorted->data;
+    g.off = (const int32_t*)off->data;
+    g.y = (uint16_t*)Y->data;
+    g.T = (uint32_t)T;
+    g.N = (uint32_t)N;
+    g.n_expert = (uint32_t)n_expert;
+    if (top_k * T > (long long)1 << 31) return R3DH_NO(RAD_E_SHAPE);
+    g.inv_k = top_k == 1 ? 0u : (uint32_t)(((uint64_t)1 << 32) / (uint64_t)top_k + 1u);
+    g.x_ld = (uint32_t)a_ld;
+    g.xs_ld = (uint32_t)as_ld;
+    g.y_ld = (uint32_t)y_ld;
+    g.inv_ft = parts > 1 ? (uint32_t)(((uint64_t)1 << 32) / (uint64_t)(N / parts / 16) + 1u) : 0u;
+    g.mode = (a_sorted ? 1u : 0u) | 1u << 1 |
+             (a_group == 2 * (long long)kBlock ? 8u : 0u) | (uint32_t)parts << 8;
+    g.gx = (uint32_t)T;
+    g.map = nullptr;
+    g.chain = r3dh_geti_or(a, "chain", 0) != 0;
+    /* A wide-K decode launch is the K-split form. A cohort that would have chosen the run-map
+     * grid used the whole-K form there, which one block layout cannot serve in the same launch. */
+    const bool wide_k = g.nkb >= 8u &&
+                        (g.T < kOneWaveMinRows || (g.N / 16u) % 4u);
+    if (wide_k)
+        for (int q = 0; q < (int)nco; ++q)
+            if ((uint64_t)2u * g.T > (uint64_t)3u * m.len[q])
+                return R3DH_NO(RAD_E_UNSUPPORTED);
+
+    const int rc = launch_multi(g, stream);
+    if (rc != RAD_OK) return rc;
+    R3DH_MOEIQR_CHK();
+    return RAD_OK;
+}
+
 int64_t moe_iqr_scratch(const RadArgs* a) {
     const long long n_expert = r3dh_geti_or(a, "n_expert", 0);
     const long long top_k    = r3dh_geti_or(a, "top_k", 0);
@@ -795,5 +1026,8 @@ extern "C" int r3dh_rad_moe_gemm_iqr(const RadArgs* a, RadStream s) {
 }
 extern "C" int r3dh_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s) {
     return moe_iqr_launch(a, s, 4);
+}
+extern "C" int r3dh_rad_moe_gemm_iqr_multi(const RadArgs* a, RadStream s) {
+    return moe_iqr_multi_launch(a, s);
 }
 extern "C" int64_t r3dh_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_iqr_scratch(a); }

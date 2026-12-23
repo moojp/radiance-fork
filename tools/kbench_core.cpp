@@ -541,7 +541,7 @@ int64_t default_footprint(int64_t cache_bytes) {
 }
 
 bool rotated(int role, int64_t bytes, int64_t big_input) {
-    if (role == RAD_OPD_WEIGHT || role == RAD_OPD_WTAB) return true;
+    if (role == RAD_OPD_WEIGHT || rad_opd_is_wtab(role)) return true;
     return role == RAD_OPD_IN && big_input > 0 && bytes >= big_input;
 }
 

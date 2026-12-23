@@ -130,7 +130,7 @@ RotPlan plan_rotation(const TimedCase& c, int64_t footprint) {
 
 /* A weight table rotated through pointer tables: stacked [n, ...] with equal entries. */
 bool table_form(const TimedOperand& d, int64_t* n, int64_t* entry) {
-    if (d.role != RAD_OPD_WTAB || d.t.rank < 2 || d.t.shape[0] <= 0 || d.t.stride[0] == 0)
+    if (!rad_opd_is_wtab(d.role) || d.t.rank < 2 || d.t.shape[0] <= 0 || d.t.stride[0] == 0)
         return false;
     *n = d.t.shape[0];
     if (d.bytes % *n) return false;

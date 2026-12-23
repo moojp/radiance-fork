@@ -41,7 +41,7 @@ inline LoadedSchemas load_kernel_schemas(
             spec.n_operands = sc->n_operands;
             for (int k = 0; sc->operands && k < sc->n_operands; ++k) {
                 if (!sc->operands[k].optional) spec.n_req_operands = k + 1;
-                if (sc->operands[k].role == RAD_OPD_WTAB) {
+                if (rad_opd_is_wtab(sc->operands[k].role)) {
                     ++spec.n_tab;
                 } else if (sc->operands[k].role == RAD_OPD_WEIGHT) {
                     ++spec.w_max;

@@ -103,11 +103,12 @@ __device__ __forceinline__ void quant_groups(const float (&v)[SUB][4], float* __
         }
     }
 }
-template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1, class CH = HaloUnchained>
+template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1, class CH = HaloUnchained,
+          bool CLAMPED = false>
 __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
     const uint16_t* __restrict__ gu, uint16_t* __restrict__ y, uint8_t* __restrict__ q,
     float* __restrict__ s, uint32_t n, uint32_t nkb, uint32_t gu_ld, uint32_t y_ld,
-    uint32_t q_ld, uint32_t s_ld) {
+    uint32_t q_ld, uint32_t s_ld, float limit) {
     if constexpr (CH::on) r3dh_chain_wait();
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
@@ -133,9 +134,14 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
                 }
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float g = bf2f(gb[j]);
+                    float g = bf2f(gb[j]);
+                    float u = bf2f(ub[j]);
+                    if constexpr (CLAMPED) {
+                        g = fminf(g, limit);
+                        u = fminf(fmaxf(u, -limit), limit);
+                    }
                     const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
-                    const uint16_t h = f2bf(a * bf2f(ub[j]));
+                    const uint16_t h = f2bf(a * u);
                     if (yr) yr[c0[b] + j] = h;
                     v[b][j] = bf2f(h);
                 }
@@ -149,8 +155,7 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
 }
 }  // namespace
 
-/* gu [M][2n] bf16 (gate then up), q [M][n] i8, sc [M][n/128] f32, y [M][n] bf16 optional; act silu or sigmoid. */
-extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
+static int gated_had_quant_launch(const RadArgs* a, RadStream stream, bool clamped) {
     const RadTensor* gu = r3dh_opt(a, 0);
     const RadTensor* q  = r3dh_opt(a, 1);
     const RadTensor* sc = r3dh_opt(a, 2);
@@ -171,7 +176,11 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return R3DH_NO(RAD_E_STRIDE);
     if (r3dh_getf(a, "gate_cap", 0.0) != 0.0 || r3dh_getf(a, "up_cap", 0.0) != 0.0)
         return R3DH_NO(RAD_E_UNSUPPORTED);
-    const char* act = r3dh_gets(a, "act");
+    const double limit_d = clamped ? r3dh_getf(a, "limit", 0.0) : 0.0;
+    if (clamped && (!(limit_d > 0.0) || !std::isfinite(limit_d)))
+        return R3DH_NO(RAD_E_SHAPE);
+    const float limit = (float)limit_d;
+    const char* act = clamped ? nullptr : r3dh_gets(a, "act");
     bool sigmoid = false;
     if (act && *act) {
         if (0 == std::strcmp(act, "sigmoid")) sigmoid = true;
@@ -183,12 +192,27 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
         return R3DH_EMIT(stream, kernel, grid, block, 0, (const uint16_t*)gu->data,
                          (uint16_t*)(y ? y->data : nullptr), (uint8_t*)q->data, (float*)sc->data,
                          (uint32_t)n, (uint32_t)nkb, (uint32_t)gp, (uint32_t)(y ? yp : n),
-                         (uint32_t)qp, (uint32_t)sp);
+                         (uint32_t)qp, (uint32_t)sp, limit);
     };
     /* The chained form at decode heights (r3dh_chain.h), where the row resolved with `chain` (libhalo's rule for the rotated forms: M <= 64 * 16, a row a (token, head) pair). Every block, including those past the last group, runs the wait and the add. */
-    if (r3dh_geti_or(a, "chain", 0) != 0 && M <= 64 * 16)
+    const bool chain = r3dh_geti_or(a, "chain", 0) != 0 && M <= 64 * 16;
+    if (clamped)
+        return chain ? go(gated_quant_fp8_kernel<0, true, true, 1u, r4dchain, true>)
+                     : go(gated_quant_fp8_kernel<0, true, true, 1u, HaloUnchained, true>);
+    if (chain)
         return sigmoid ? go(gated_quant_fp8_kernel<1, true, true, 1u, r4dchain>)
                        : go(gated_quant_fp8_kernel<0, true, true, 1u, r4dchain>);
     return sigmoid ? go(gated_quant_fp8_kernel<1, true, true, 1u, HaloUnchained>)
                    : go(gated_quant_fp8_kernel<0, true, true, 1u, HaloUnchained>);
+}
+
+/* gu [M][2n] bf16 (gate then up), q [M][n] i8, sc [M][n/128] f32, y [M][n] bf16 optional;
+ * act silu or sigmoid. */
+extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
+    return gated_had_quant_launch(a, stream, false);
+}
+
+/* The clamped SwiGLU product and its rotated int8 pair in one pass. */
+extern "C" int r3dh_rad_swiglu_clamped_had_quant_i8g(const RadArgs* a, RadStream stream) {
+    return gated_had_quant_launch(a, stream, true);
 }

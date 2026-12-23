@@ -708,6 +708,8 @@ struct GateQuant {
      * library declares it and it resolves (E4M3 codes), or as one `swiglu_clamped_had_quant_i8g`
      * (rotated int8 codes, the GLM plugin's). Byte-identical to the pair either way. */
     bool fuse_clamped = false;
+    /* Select the rotated-int8 fusion without also selecting the E4M3 fusion. */
+    bool fuse_clamped_i8 = false;
     bool clamped_fused = false;
     /* Whether the bf16 product is written. A consumer of the bf16 value must request it
      * (docs/OPS.md), but a block-fp8 down_proj reads only codes and scales; only one that reads
@@ -945,9 +947,10 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
         /* Its rotated int8 twin, for an i8a8h consumer: declared only by the GLM kernel plugin
          * (plugin/glm), byte-identical to swiglu_clamped + had_quant_act_i8g at the consumer's
          * group. Without that plugin the pair below is issued as before. */
-        if (fuse_clamped && !step && !oss && !bf16 && hi8 && a.cq() && a.cs() &&
+        if ((fuse_clamped || fuse_clamped_i8) && !step && !oss && !bf16 && hi8 && a.cq() &&
+            a.cs() &&
             rad_op_declared(b, "swiglu_clamped_had_quant_i8g")) {
-            op = RAD_OP(b, "swiglu_clamped_had_quant_i8g",
+            op = RAD_OP_OPT(b, "swiglu_clamped_had_quant_i8g",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),
                                    RAD_F64("limit", limit), RAD_INT("group", a.cg()),
                                    RAD_STR("dtype", g.dtype)),

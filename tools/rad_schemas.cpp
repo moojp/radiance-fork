@@ -33,7 +33,8 @@ const char* preq(int r)  { return r == RAD_REQUIRED ? "required"
                                 : r == RAD_DERIVED  ? "derived" : "optional"; }
 const char* orole(int r) { return r == RAD_OPD_IN ? "in" : r == RAD_OPD_OUT ? "out"
                                 : r == RAD_OPD_INOUT ? "inout"
-                                : r == RAD_OPD_WTAB ? "wtab" : "weight"; }
+                                : r == RAD_OPD_WTAB ? "wtab"
+                                : r == RAD_OPD_WTAB_MIX ? "wtab-mix" : "weight"; }
 
 std::string params_of(const RadOpSchema* s) {
     std::string o;

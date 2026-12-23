@@ -739,6 +739,42 @@ int r3d_shape_logits_gemm_bf16(const RadParam* p, int n_p, int operand, RadOpdDe
     R3D_PICK(list);                              /* x, lm_head, logits */
 }
 
+/* The two GGML vocabulary ops in gemm_nt_ggml's logical form: the table is F32 for tools that
+ * fill a standalone case, while a loaded container reaches the row through its layout hook. */
+static int64_t r3d_ggml_block(const char* s) {
+    if (!s) return 0;
+    if (!std::strcmp(s, "q8_0") || !std::strcmp(s, "iq4_nl")) return 32;
+    if (!std::strcmp(s, "q5_K") || !std::strcmp(s, "q6_K") || !std::strcmp(s, "iq2_xxs") ||
+        !std::strcmp(s, "iq1_s") || !std::strcmp(s, "iq3_xxs"))
+        return 256;
+    return 0;
+}
+
+int r3d_shape_logits_gemm_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = r3d_ggml_block(gs(p, n_p, "type"));
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0),
+                  ne = gi(p, n_p, "n_embd", 0);
+    if (blk <= 0 || M <= 0 || nv <= 0 || ne <= 0 || ne % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd(D, M, ne), opd((uint32_t)RAD_F32, nv, ne), opd((uint32_t)RAD_F32, M, nv)
+    };
+    R3D_PICK(list);
+}
+
+int r3d_shape_embed_lookup_ggml(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t blk = r3d_ggml_block(gs(p, n_p, "type"));
+    const int64_t M = gi(p, n_p, "M", 0), ne = gi(p, n_p, "n_embd", 0),
+                  nv = gi(p, n_p, "n_vocab", 0), vo = gi(p, n_p, "vocab_offset", 0);
+    if (blk <= 0 || M <= 0 || ne <= 0 || nv <= 0 || vo < 0 || ne % blk)
+        return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const RadOpdDesc list[] = {
+        opd_idx(M, vo + nv), opd((uint32_t)RAD_F32, nv, ne), opd(D, M, ne)
+    };
+    R3D_PICK(list);
+}
+
 /* The quantised GEMM. `dtype` names the scheme, which fixes which operands are coded:
  *
  *   fp8a16   a bf16, b the checkpoint's E4M3 [N][K], b_scale one f32 per 128x128 block (the
@@ -2211,5 +2247,32 @@ extern "C" int r3d_shape_wres_read_had_quant_i8g(const RadParam* p, int n_p, int
     const RadOpdDesc l[] = { opd((uint32_t)RAD_BF16, M, s * n), opd((uint32_t)RAD_F32, s),
                              opd((uint32_t)RAD_F32, n), opd((uint32_t)RAD_I8, M, n),
                              opd((uint32_t)RAD_F32, M, n / g), opd((uint32_t)RAD_BF16, M, n) };
+    R3D_PICK(l);
+}
+
+/* The decode-band fused IQR MoE row: one weight and scale pointer table covers all consecutive
+ * cohorts.  This logical description is used by tools; loaded containers arrive through the
+ * shared IQR layout hooks, one form per entry. */
+extern "C" int r3d_shape_moe_iqr_multi(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), N = gi(p, n_p, "N", 0), K = gi(p, n_p, "K", 0),
+                  ne = gi(p, n_p, "n_expert", 0), top_k = gi(p, n_p, "top_k", 0),
+                  group = gi(p, n_p, "group", 128), a_group = gi(p, n_p, "a_group", group),
+                  nco = gi(p, n_p, "n_cohorts", 0);
+    if (M < 1 || N < 1 || K < 1 || ne < 1 || top_k < 1 || group != 128 || nco < 1 || nco > 4 ||
+        a_group < 1 || K % a_group)
+        return RAD_E_UNSUPPORTED;
+    const char* order = gs(p, n_p, "a_order");
+    const bool sorted = order && !std::strcmp(order, "sorted");
+    const int64_t ar = sorted ? M * top_k : M;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_I8, ar, K),
+        opd((uint32_t)RAD_F32, ar, K / a_group),
+        opd((uint32_t)RAD_I8, ne, N, K),
+        opd((uint32_t)RAD_F32, ne, N, (K + 127) / 128),
+        opd_idx(M * top_k, 0, M * top_k, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE),
+        opd_idx(ne + 1, 0, M * top_k + 1, -1, (uint32_t)RAD_OPD_F_IDX_PREFIX),
+        opd((uint32_t)RAD_BF16, M * top_k, N),
+        opd_none(),
+    };
     R3D_PICK(l);
 }

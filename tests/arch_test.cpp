@@ -15740,20 +15740,29 @@ TEST(qwen4exp_serves_trellis_experts_at_two_stored_widths) {
         check_rate_tail(w, { 3, 7 });
     }
     CHECK_EQ(ordered, 1);
-    /* And the step issues both windows, in ascending label order over the one counts array. */
+    /* And the step issues both windows, in ascending label order over the one counts array.
+     * The R3D optional row may pack both cohorts into one decode launch; otherwise the two
+     * ordinary cohort rows remain the fallback. */
     auto k = kit(b, { 1 }, {});
     const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() }, 0, 1);
     CHECK_PASSES(b, v);
     REQUIRE_EQ(v.size(), (size_t)1);
-    int igu = 0, idn = 0;
+    int igu = 0, idn = 0, idn_multi = 0;
     for (const auto& ig : v[0]->issues) {
         const RecOp* o = b.op_of(ig.op);
-        if (!o || o->op != "moe_gemm_q" || o->w.empty()) continue;
+        if (!o || o->w.empty()) continue;
         if (b.weights[(size_t)o->w[0] - 1].name.rfind("blk.1.", 0) != 0) continue;
-        (pstr(o, "a_order") == "token" ? igu : idn) += 1;
+        if (o->op == "moe_gemm_q") {
+            (pstr(o, "a_order") == "token" ? igu : idn) += 1;
+        } else if (o->op == "moe_gemm_q_iqr_multi") {
+            CHECK_EQ(pstr(o, "a_order"), std::string("sorted"));
+            CHECK_EQ(pint(o, "n_cohorts"), 2);
+            idn_multi += 1;
+        }
     }
     CHECK_EQ(igu, 2);
-    CHECK_EQ(idn, 2);
+    CHECK_EQ(idn + 2 * idn_multi, 2);
+    CHECK_EQ(idn_multi, 1);
 }
 
 /* Two rates AND two of the thirty-two experts kept plain bf16: the relabel is what protects

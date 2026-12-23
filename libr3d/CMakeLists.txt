@@ -226,6 +226,9 @@ set(R3D_UNITS
   # H's eight other bodies) so the two branches merge additively -- the naming decision is in the
   # unit's header. Batches D2/D3 add the six roundtrip bodies and the two router bodies here.
   "r3d_ds41_elem_g|"
+  # DeepSeek-V4.1's GGML q8_0 token embedding and lm_head (the two vocabulary ops its GGUF-native
+  # blocks use on RDNA3).
+  "r3d_ds41_ggml|"
   # A row in r3d_rows.cpp must name an entry point defined by one of these units: an undefined
   # symbol makes the whole plugin fail to load.
 )
@@ -286,6 +289,15 @@ list(APPEND R3D_SRC
 set(R3D_DECLARATION r3d_rows.cpp r3d_shapes.cpp r3d_fuse.cpp r3dh_bf16x12_layout.cpp
                     ${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_layout.cpp
                     ${CMAKE_CURRENT_SOURCE_DIR}/../libhalo/halo_fp8_layout.cpp)
+
+# The GGML-native vocabulary rows relayout their container planes through the one shared
+# definition of llama.cpp's block formats.
+set(R3D_GGML_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../libquant)
+if(EXISTS ${R3D_GGML_DIR}/lq_ggml_planes.cpp)
+  list(APPEND R3D_DECLARATION ${R3D_GGML_DIR}/lq_ggml_planes.cpp
+       ${R3D_GGML_DIR}/lq_ggml_dequant.cpp ${R3D_GGML_DIR}/lq_ggml_tables.cpp)
+  set(R3D_HAVE_GGML 1)
+endif()
 list(APPEND R3D_SRC ${CMAKE_CURRENT_SOURCE_DIR}/r3d_gemm_iqr.hip)
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_iqr.hip")
 list(APPEND R3D_SRC "${CMAKE_CURRENT_SOURCE_DIR}/r3dh_moe_gemm_iqr.hip")
@@ -315,6 +327,10 @@ target_include_directories(libr3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelc
 string(REPLACE ";" " " R3D_BUILD_TARGET "${R3D_GPU_TARGETS}")
 target_compile_definitions(libr3d PRIVATE R3D_BUILD_TARGET="${R3D_BUILD_TARGET}")
 target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUANT_SINGLE_PASS)
+if(R3D_HAVE_GGML)
+  target_compile_definitions(libr3d PRIVATE R3D_HAVE_GGML=1)
+  target_include_directories(libr3d PRIVATE ${R3D_GGML_DIR})
+endif()
 
 # Catalogue dump: prints every row and, on a card, calls each launch with a minimal valid input, to
 # catch transcription errors in the constraint table. It dlopens the plugin so an undefined symbol

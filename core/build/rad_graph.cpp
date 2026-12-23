@@ -535,7 +535,7 @@ static json schema_json(const RadOpSchema* s) {
         json p;
         p["name"] = s->operands[i].name ? s->operands[i].name : "?";
         p["role"] = role == RAD_OPD_OUT ? "out" : role == RAD_OPD_INOUT ? "inout"
-                  : role == RAD_OPD_WEIGHT ? "weight" : role == RAD_OPD_WTAB ? "wtab" : "in";
+                  : role == RAD_OPD_WEIGHT ? "weight" : rad_opd_is_wtab(role) ? "wtab" : "in";
         p["optional"] = s->operands[i].optional != 0;
         os.push_back(std::move(p));
     }

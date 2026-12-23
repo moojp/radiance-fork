@@ -46,6 +46,9 @@
 #include "r3d_i8_gemm_rows.h"
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
+#ifdef R3D_HAVE_GGML
+#include "lq_ggml_layout.h"
+#endif
 #ifdef R3D_EXPERT_IQR
 #include "r3dh_moe_iqr.h"
 #endif
@@ -876,6 +879,20 @@ extern "C" int r3dh_rad_layout_iqr_vocab(const RadParam*, int, int, const RadEnc
 extern "C" int r3dh_rad_relayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
 extern "C" int r3dh_rad_unrelayout_iqr_vocab(const RadParam*, int, int, const RadEncoding*, const int*, const void*, int64_t, const RadTensor*, int);
 static const RadConstraint cLogitsVocabIqr[] = { C_DIV("n_embd", 256), C_IN("dtype", "bf16") };
+
+#ifdef R3D_HAVE_GGML
+/* DeepSeek-V4.1 stores its token embedding and lm_head as GGUF q8_0 blocks. The shared lq_ggml
+ * hooks pack the container's q8_0 planes into llama.cpp's 34-byte blocks; the RDNA3 lanes below
+ * compute the same f32 dequantisation and dot as libref. */
+static const RadConstraint cDs41GgLogitsQ8[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_IN("type", "q8_0"), C_IN("dtype", "bf16"),
+};
+static const RadConstraint cDs41GgEmbedQ8[] = {
+    C_GE("M", 1), C_GE("n_vocab", 1), C_GE("n_embd", 32), C_DIV("n_embd", 32),
+    C_IN("type", "q8_0"), C_IN("dtype", "bf16"),
+};
+#endif
 /* The IQR lm-head row (logits_gemm_iqr): the entry lives in r3d_logits_gemm_i8.hip beside the
  * i8 row's; the hooks are the r3dh IQR family r3dh_iqr_layout.cpp generates. */
 extern "C" int r3d_rad_logits_gemm_iqr(const RadArgs*, RadStream);
@@ -957,6 +974,9 @@ static const RadConstraint cHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group
                                               C_DIV("n", 128) };
 static const RadConstraint cGatedHadQuantI8gMg[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
                                                      C_DIV("n", 128), C_GE("n", 256) };
+static const RadConstraint cSwiGluClampedHadQuantI8g[] = {
+    C_IN("dtype", "bf16"), C_EQ("group", 128), C_DIV("n", 128), C_GE("n", 128),
+};
 static const RadConstraint cGateHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
                                                   C_DIV("n", 128) };
 static const RadConstraint cRmsHadQuantI8g[] = { C_IN("dtype", "bf16"), C_EQ("group", 128),
@@ -1042,6 +1062,12 @@ static const RadConstraint cIqrGateFull[] = IQR_GATE_CONSTRAINTS(1280, 1280);
 static const RadConstraint cMoeGemmIqr[] = {
     C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 1), C_LE("n_expert", 512),
     C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_GE("a_group", 128), C_LE("a_group", 256),
+};
+static const RadConstraint cMoeGemmIqrMulti[] = {
+    C_GE("M", 1), C_DIV("N", 16), C_DIV("K", 128), C_GE("n_expert", 2), C_LE("n_expert", 512),
+    C_GE("top_k", 1), C_EQ("group", 128), C_IN("dtype", "i8a8h"), C_GE("a_group", 128),
+    C_LE("a_group", 256), C_GE("n_cohorts", 1), C_LE("n_cohorts", 4), C_GE("c0_n", 2),
+    C_LE("c0_n", 512),
 };
 #endif
 static const RadConstraint cMoeGemmQW4A8[] = { C_IN("dtype", "w4a8"), C_GE("n_expert", 1),
@@ -3228,6 +3254,13 @@ ROW_DEV_NOTUNE("gated_had_quant_i8g_g128_bf16", "gated_had_quant_i8g", "quant",
     "bf16 gate_up [M,2n], int8 codes (row-major), f32 scale per 128 columns, optional bf16 product",
     R3D_PRIO_ONLY, cGatedHadQuantI8gMg, r3dh_rad_gated_had_quant_i8g, nullptr, nullptr, nullptr, r3d_shape_gated_had_quant_i8g),
 
+ROW_DEV_NOTUNE("swiglu_clamped_had_quant_i8g_bf16", "swiglu_clamped_had_quant_i8g", "quant",
+    "clamped SwiGLU, a 128-wide block Hadamard and per-(row, 128) int8 quantisation in one pass",
+    "group 128 and n a multiple of 128; a wave a (row, 128-column group), the clamped product rounded to bf16 once, then the rotated int8 codes and f32 scales; byte-identical to swiglu_clamped + had_quant_act_i8g",
+    "bf16 gate_up [M, 2n], int8 codes (row-major), f32 scale per 128 columns, optional bf16 product",
+    R3D_PRIO_ONLY, cSwiGluClampedHadQuantI8g, r3dh_rad_swiglu_clamped_had_quant_i8g, nullptr,
+    nullptr, nullptr, r3d_shape_gated_had_quant_i8g),
+
 ROW_DEV_NOTUNE("gated_had_quant_iq8r", "gated_had_quant_i8g", "quant",
     "gated_had_quant_i8g at IQ8R's group: one int8 scale per 256 columns, each 128-wide half rotated on its own",
     "n a multiple of 256 and group 256; the gate and up halves of a packed [M, 2n] plane, the product rounded to bf16 once and handed back UNROTATED in out_bf16; one wave a (row, group), scale amax / 127 over the pair (1 for an all-zero group), libref's gated_quant_fp8 + had_quant_act_i8g",
@@ -3521,6 +3554,15 @@ ROW_DEV_NOTUNE("moe_gemm_iqr_mod4", "moe_gemm_q_mod4", "moe",
     "as moe_gemm_iqr, every class",
     "as moe_gemm_iqr",
     R3D_PRIO_ONLY, cMoeGemmIqr, r3dh_rad_moe_gemm_iqr_mod4, r3dh_rad_moe_gemm_iqr_scratch, r3dh_rad_layout_moe_iqr_mod4, r3dh_rad_relayout_moe_iqr_mod4, nullptr, r3dh_rad_unrelayout_moe_iqr_mod4),
+/* The decode-band fused row: all rate cohorts of one projection are served by one launch.  It
+ * shares the ordinary IQR stored layout; only the operation and its one mixed-form table differ. */
+ROW_DEV_NOTUNE("moe_gemm_iqr_multi", "moe_gemm_q_iqr_multi", "moe",
+    "moe_gemm_iqr over up to four consecutive IQR rate cohorts of different code widths in one decode launch",
+    "as moe_gemm_iqr; all cohorts share N, K and parts, each cohort has an even local expert count, and only the i8a8h decode band is served",
+    "i8 activation and f32 group scales; an IQR weight table whose entries carry the cohorts' forms; bf16 out",
+    R3D_PRIO_ONLY, cMoeGemmIqrMulti, r3dh_rad_moe_gemm_iqr_multi, nullptr,
+    r3dh_rad_layout_moe_iqr, r3dh_rad_relayout_moe_iqr, r3d_shape_moe_iqr_multi,
+    r3dh_rad_unrelayout_moe_iqr),
 #endif
  ROW_DEV("moe_gemm_q_e4m3", "moe_gemm_q", "moe",
     "The grouped quantised GEMM over the model's fp8a8f32 experts: y[i] = a[sorted_tok[i]/top_k] @ w_e^T with a per-(row, grid-of-K) scale fold, e the expert of sorted row i",
@@ -4895,6 +4937,28 @@ ROW_DEV_NOTUNE("logits_gemm_i8", "logits_gemm", "vocab",
     "bf16 x, i8 head with a bf16 scale per ROW per 128 columns stored in the row's tail, F32 LOGITS OUT, fp32 accumulate; the stored bytes are libhalo's, so a .rad loads unchanged",
     R3D_PRIO_VOCAB_M1, cLogitsGemmI8, r3d_rad_logits_gemm_i8, nullptr, r3d_layout_i8_logits, r3d_relayout_i8_logits, nullptr),
 
+#ifdef R3D_HAVE_GGML
+ROW_DEV_NOTUNE("logits_gemm_ggml_q8", "logits_gemm_ggml", "vocab",
+    "logits[M, n_vocab] f32 over a GGUF-native q8_0 lm_head",
+    "one warp per vocabulary row, up to eight activation rows sharing each weight read; lanes walk "
+    "K in 32-value blocks in f32; q8_0 blocks are d(f16) + 32 signed bytes, and the weight is read "
+    "as llama.cpp's blocks after the shared load-time relayout",
+    "bf16 x, U8 native q8_0 lm_head (or the f32 logical form), f32 logits",
+    R3D_PRIO_VOCAB_M1, cDs41GgLogitsQ8, r3d_rad_logits_gemm_ggml_q8, nullptr,
+    lq::ggml::lq_ggml_layout, lq::ggml::lq_ggml_relayout, r3d_shape_logits_gemm_ggml,
+    lq::ggml::lq_ggml_unrelayout),
+
+ROW_DEV_NOTUNE("embed_lookup_ggml_q8", "embed_lookup_ggml", "vocab",
+    "embedding gather from a GGUF-native q8_0 table",
+    "one workgroup per token; 256 threads cover the row and decode each value from its block's "
+    "f16 scale and signed byte",
+    "i32 tokens, U8 native q8_0 table (or the f32 logical form), bf16 x; negative or out-of-range "
+    "ids write zero rows",
+    R3D_PRIO_ONLY, cDs41GgEmbedQ8, r3d_rad_embed_lookup_ggml_q8, nullptr,
+    lq::ggml::lq_ggml_layout, lq::ggml::lq_ggml_relayout, r3d_shape_embed_lookup_ggml,
+    lq::ggml::lq_ggml_unrelayout),
+#endif
+
 /* libhalo's IQR head row (halo_rows.cpp:2640), declared after logits_gemm_i8 as libhalo declares
  * it, under the dense-IQR gate: the layout hooks are the r3dh IQR family r3dh_iqr_layout.cpp
  * generates (macro names verified in the built library), which exists only with gfx1100. The
@@ -5841,6 +5905,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_qrow_h512_gqa8_bf16kv", "attn_qrow_h512_gqa8_i8kv",
         /* the activation quantisers (r3dh_quant_act_fp8.hip, r3dh_gated_quant.hip) */
         "had_quant_act_i8g_halo", "gated_had_quant_i8g_g128_bf16",
+        "swiglu_clamped_had_quant_i8g_bf16",
         /* the gdn conv recurrent update (r3dh_gdn_recurrent_update.hip) */
         "gdn_conv_recurrent_update_k128_v128", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* the gated residual's read and the MTP head's entry (r3dh_hc_read.hip, r3dh_mtp_enter.hip),

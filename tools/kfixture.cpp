@@ -84,7 +84,7 @@ constexpr int64_t KF_MAX_NUMEL = (int64_t)1 << 40;
 /* Whether a loaded operand can describe a case (Kfixture::load). Absent operands carry nothing to
  * check. */
 bool operand_valid(const KfOperand& o) {
-    if (o.role < RAD_OPD_IN || o.role > RAD_OPD_WTAB) return false;
+    if (o.role < RAD_OPD_IN || o.role > RAD_OPD_WTAB_MIX) return false;
     if (o.absent) return true;
     if (rad_dtype_bits(o.dtype) <= 0) return false;
     if (o.shape.empty() || o.shape.size() > (size_t)RAD_MAX_RANK) return false;
@@ -571,11 +571,11 @@ void kf_draw(const std::vector<KfOperand>& opd, size_t k, int64_t M, int64_t voc
     out->assign((size_t)rad_dtype_bytes(d.dtype, n), 0);
     if (n <= 0 || d.absent || out->empty()) return;   /* empty: a dtype the core cannot size */
     if (d.role != RAD_OPD_IN && d.role != RAD_OPD_INOUT && d.role != RAD_OPD_WEIGHT &&
-        d.role != RAD_OPD_WTAB)
+        !rad_opd_is_wtab(d.role))
         return;
     if (d.undrawn) return;
-    const bool weightish = d.role == RAD_OPD_WEIGHT || d.role == RAD_OPD_WTAB;
-    if (d.role == RAD_OPD_WTAB && d.has_enc) {
+    const bool weightish = d.role == RAD_OPD_WEIGHT || rad_opd_is_wtab(d.role);
+    if (rad_opd_is_wtab(d.role) && d.has_enc) {
         std::string why;
         if (kf_draw_table(d, k, out, &why) != RAD_OK) out->assign(out->size(), 0);
         return;

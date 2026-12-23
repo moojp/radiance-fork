@@ -71,9 +71,9 @@ static bool ref_storable(uint32_t dt) {
 /* A weight operand stored in the joined form of abi/rad_planes.h, or a table whose first entry is:
  * its dtype is the first plane's, and the kernel reads each plane by the dtype its entry names. */
 static bool ref_joined_weight(const RadTensor& t, int role) {
-    if (role != RAD_OPD_WEIGHT && role != RAD_OPD_WTAB) return false;
+    if (role != RAD_OPD_WEIGHT && !rad_opd_is_wtab(role)) return false;
     const void* p = t.data;
-    if (role == RAD_OPD_WTAB && t.rank >= 1 && t.stride[0] == 0)
+    if (rad_opd_is_wtab(role) && t.rank >= 1 && t.stride[0] == 0)
         p = t.shape[0] > 0 ? ((void* const*)t.data)[0] : nullptr;
     return rad_planes_header(p) != nullptr;
 }

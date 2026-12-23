@@ -297,10 +297,46 @@ struct Dec {
     /* The lane's four values of each of the tile's 16 rows, packed. `ratio` is row (lane & 15)'s
      * tcq_rb ratio for this block (rb_ratio). UNS (a computed trellis off the tcq_rb grid): each
      * value as its unsigned byte sum, the value plus 126, which the caller corrects in its sums. */
+    __device__ static void mad_ab(const Ctx& c, uint32_t& A, uint32_t& Bc) {
+        static_assert(TR && MAD && F::LRB == 0,
+                      "mad_ab: computed trellis under one scale a row");
+        constexpr Form f{ F::KIND, F::B, F::LV, F::L, F::LRB, F::SC, 0 };
+        const uint32_t* ab = (const uint32_t*)(c.W + aux_off(f, c.N, (int64_t)c.nkb * 128));
+        A = ldg_dw(ab);
+        Bc = ldg_dw(ab + 1);
+    }
+
+    /* RDNA4's streamed form: compute and pack each row as it is made instead of retaining all 64
+     * states in registers. A and Bc are wave-uniform and loaded once for the whole K loop. */
+    template <bool UNS = false>
+    __device__ static void rows_mad(const Raw& r, uint32_t A, uint32_t Bc, uint32_t (&w)[16]) {
+        static_assert(TR && MAD && F::LRB == 0,
+                      "rows_mad: computed trellis under one scale a row");
+        uint32_t cw[4][NW], mw[4][NW];
+        columns(r, cw);
+        mids(cw, mw);
+#pragma unroll
+        for (uint32_t q = 0; q < 16; ++q) {
+            uint32_t v[4];
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e) {
+                const uint32_t h = (__umul24(state(cw, mw, q, e), A) + Bc) & 0x3F3F3F3Fu;
+                v[e] = (uint32_t)__builtin_amdgcn_sudot4(
+                    false, (int)h, false, 0x01010101, UNS ? 0 : -126, false);
+            }
+            w[15u - q] = pack4(pack2(v[0], v[1]), pack2(v[2], v[3]));
+        }
+    }
+
     template <bool UNS = false>
     __device__ static void rows(const Raw& r, const Ctx& c, float ratio, uint32_t (&w)[16]) {
         static_assert(!UNS || (MAD && F::LRB == 0), "unsigned values: a computed trellis, one scale a row");
-        if constexpr (TR) {
+        if constexpr (TR && MAD && F::LRB == 0) {
+            (void)ratio;
+            uint32_t A, Bc;
+            mad_ab(c, A, Bc);
+            rows_mad<UNS>(r, A, Bc, w);
+        } else if constexpr (TR) {
             /* All 64 states, then all 64 lookups, then the values: the LDS reads go out together
              * instead of each waiting on the last's use. */
             uint32_t st[64], cw[4][NW], mw[4][NW];

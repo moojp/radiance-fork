@@ -36,6 +36,7 @@
 #define RAD_SO_WGT(n)  { (n), RAD_OPD_WEIGHT, 0 }
 #define RAD_SO_WGTO(n) { (n), RAD_OPD_WEIGHT, 1 }
 #define RAD_SO_WTAB(n) { (n), RAD_OPD_WTAB,   0 }
+#define RAD_SO_WTAB_MIX(n) { (n), RAD_OPD_WTAB_MIX, 0 }
 #define RAD_SCH_ARR(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
 
 static const RadParamSpec kRadSp_0[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_S("act"), RAD_SP_S("dtype") };
@@ -196,6 +197,7 @@ static const RadParamSpec kRadSp_148[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_
 static const RadParamSpec kRadSp_149[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_S("a_order"), RAD_SP_S("type"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_150[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_I("group"), RAD_SP_S("a_order"), RAD_SP_S("dtype"), RAD_SP_IO("N_odd"), RAD_SP_IO("K_odd"), RAD_SP_IO("parts"), RAD_SP_IO("a_group"), RAD_SP_IO("dot_wide"), RAD_SP_IO("no_zero_tail") };
 static const RadParamSpec kRadSp_moe_relu2_fp8[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_I("group"), RAD_SP_S("a_order"), RAD_SP_S("dtype"), RAD_SP_IO("N_odd"), RAD_SP_IO("K_odd"), RAD_SP_IO("parts"), RAD_SP_IO("a_group"), RAD_SP_IO("dot_wide"), RAD_SP_IO("no_zero_tail"), RAD_SP_F("limit"), RAD_SP_IO("round"), RAD_SP_IO("out_group"), RAD_SP_IO("ue8m0") };
+static const RadParamSpec kRadSp_moe_iqr_multi[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_I("group"), RAD_SP_S("a_order"), RAD_SP_S("dtype"), RAD_SP_IO("parts"), RAD_SP_IO("a_group"), RAD_SP_I("n_cohorts"), RAD_SP_I("c0_n"), RAD_SP_I("c0_f"), RAD_SP_I("c1_n"), RAD_SP_I("c1_f"), RAD_SP_IO("c2_n"), RAD_SP_IO("c2_f"), RAD_SP_IO("c3_n"), RAD_SP_IO("c3_f"), RAD_SP_IO("dot_wide") };
 static const RadParamSpec kRadSp_151[] = { RAD_SP_I("M"), RAD_SP_I("N"), RAD_SP_I("K"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_I("group"), RAD_SP_S("a_order"), RAD_SP_S("dtype"), RAD_SP_IO("N_1"), RAD_SP_IO("K_1"), RAD_SP_IO("N_2"), RAD_SP_IO("K_2"), RAD_SP_IO("N_3"), RAD_SP_IO("K_3"), RAD_SP_IO("parts"), RAD_SP_IO("a_group"), RAD_SP_IO("dot_wide") };
 static const RadParamSpec kRadSp_152[] = { RAD_SP_I("M"), RAD_SP_I("n_expert"), RAD_SP_I("top_k"), RAD_SP_IO("expert_base"), RAD_SP_SO("protect") };
 static const RadParamSpec kRadSp_153[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_F("eps"), RAD_SP_S("dtype"), RAD_SP_FO("wadd"), RAD_SP_IO("ngroup"), RAD_SP_SO("fc") };
@@ -525,6 +527,7 @@ static const RadOperandSpec kRadSo_164[] = { RAD_SO_IN("y_expert"), RAD_SO_IN("e
 static const RadOperandSpec kRadSo_165[] = { RAD_SO_IN("y_expert"), RAD_SO_IN("expert_w"), RAD_SO_IN("inverse"), RAD_SO_INO("shared"), RAD_SO_INO("shared_gate"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_166[] = { RAD_SO_IN("a"), RAD_SO_WTAB("w"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_167[] = { RAD_SO_IN("a"), RAD_SO_INO("a_scale"), RAD_SO_WTAB("w"), RAD_SO_WTAB("w_scale"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_WTAB("w_odd"), RAD_SO_WTAB("w_odd_scale"), RAD_SO_OUT("y"), RAD_SO_INO("split") };
+static const RadOperandSpec kRadSo_moe_iqr_multi[] = { RAD_SO_IN("a"), RAD_SO_INO("a_scale"), RAD_SO_WTAB_MIX("w"), RAD_SO_WTAB_MIX("w_scale"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_OUT("y"), RAD_SO_INO("split") };
 static const RadOperandSpec kRadSo_moe_gated[] = { RAD_SO_IN("a"), RAD_SO_INO("a_scale"), RAD_SO_WTAB("w"), RAD_SO_WTAB("w_scale"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_WTAB("w_odd"), RAD_SO_WTAB("w_odd_scale"), RAD_SO_OUT("q"), RAD_SO_OUT("q_scale"), RAD_SO_INO("split") };
 static const RadOperandSpec kRadSo_168[] = { RAD_SO_IN("a"), RAD_SO_INO("a_scale"), RAD_SO_WTAB("w"), RAD_SO_WTAB("w_scale"), RAD_SO_IN("sorted_tok"), RAD_SO_IN("expert_offset"), RAD_SO_WTAB("w_1"), RAD_SO_WTAB("w_1_scale"), RAD_SO_WTAB("w_2"), RAD_SO_WTAB("w_2_scale"), RAD_SO_WTAB("w_3"), RAD_SO_WTAB("w_3_scale"), RAD_SO_OUT("y"), RAD_SO_INO("split") };
 static const RadOperandSpec kRadSo_169[] = { RAD_SO_IN("expert_ids"), RAD_SO_OUT("sorted_tok"), RAD_SO_OUT("expert_offset"), RAD_SO_OUT("expert_count") };
@@ -1024,6 +1027,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "moe_gemm_ggml", RAD_SCH_ARR(kRadSp_149), RAD_SCH_ARR(kRadSo_166), "moe_gemm with each expert's weight in llama.cpp's blocks of GGUF type `type`: y[i] = a[row(i)] . w[e]^T in sorted order, row(i) per `a_order` as moe_gemm, a dropped slot a row of zeros. `w` is a WEIGHT TABLE of n_expert entries, each read as gemm_nt_ggml reads its weight (native blocks, or the float [N, K] logical form), so each output row equals gemm_nt_ggml's for its row and expert." },
     { "moe_gemm_q", RAD_SCH_ARR(kRadSp_150), RAD_SCH_ARR(kRadSo_167), "moe_gemm with quantised operands, `a_order` included: an activation scale stream per row per group of K -- with a row for every row `a` has -- and one weight scale plane per expert shaped [ceil(N/group), ceil(K/group)]. The group sub-sum is accumulated from the raw codes and scaled once, exactly as `gemm_nt_q` does. The experts are two tables by parity: `w` the even ones at [N, K], `w_odd` the odd ones at [N_odd, K_odd], expert e at entry e/2. The output is max(N, N_odd) wide in `parts` stacked parts, and a narrower class fills each part's leading columns and zeros the rest." },
     { "moe_gemm_q_gated", RAD_SCH_ARR(kRadSp_150), RAD_SCH_ARR(kRadSo_moe_gated), "Fused moe_gemm_q (parts=2, a_order=token, dtype=i8a8h) + SiLU gate*up + FWHT-128 + int8 group-128 quantisation: writes rotated int8 codes `q` [T, N/2] and f32 scales `q_scale` [T, N/256], byte-identical to moe_gemm_q followed by gated_had_quant_i8g." },
+    { "moe_gemm_q_iqr_multi", RAD_SCH_ARR(kRadSp_moe_iqr_multi), RAD_SCH_ARR(kRadSo_moe_iqr_multi), "moe_gemm_q over up to four consecutive IQR expert cohorts of different code widths in one launch. `w` and `w_scale` are pointer tables in cohort order, with the cN_n/cN_f parameters naming each cohort's expert count and packed IQR form; every cohort has the same N, K and parts. The output is byte-identical to issuing the cohorts' ordinary moe_gemm_q rows in order." },
     { "moe_gemm_q_mod4", RAD_SCH_ARR(kRadSp_151), RAD_SCH_ARR(kRadSo_168), "moe_gemm_q over FOUR weight-table classes by the expert's number mod 4: `w` class 0 at [N, K], `w_q` class q at [N_q, K_q], expert e at entry e/4 of class e%4. The output is as wide as the widest class in `parts` stacked parts, and a narrower class fills each part's leading columns and zeros the rest." },
     { "moe_gemm_q_relu2_fp8", RAD_SCH_ARR(kRadSp_moe_relu2_fp8), RAD_SCH_ARR(kRadSo_moe_gated), "Fused moe_gemm_q (parts=1, a_order=token) + clamped relu^2 (relu2_clamped: limit, round=1) + per-group E4M3 activation quantisation (out_group=32, ue8m0=1): writes E4M3 codes `q` [T, N] and f32 scales `q_scale` [T, N/out_group], byte-identical to moe_gemm_q followed by relu2_clamped_quant_fp8." },
     { "moe_gemm_q_sparse6", RAD_SCH_ARR(kRadSp_sparse6), RAD_SCH_ARR(kRadSo_sparse6), "Cyclic TP6 grouped GEMM: one compact weight table omits sorted regular experts e % 6 == skip_mod6; their output rows are zero." },
@@ -1284,6 +1288,7 @@ static inline RadKernelSchemaSubset rad_build_kernel_schema_subset(
 #undef RAD_SO_WGT
 #undef RAD_SO_WGTO
 #undef RAD_SO_WTAB
+#undef RAD_SO_WTAB_MIX
 #undef RAD_SCH_ARR
 
 #endif /* RAD_OP_SCHEMAS_H */

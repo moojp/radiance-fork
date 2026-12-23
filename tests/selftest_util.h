@@ -465,7 +465,8 @@ inline const std::vector<MoeIqrShape>& st_moe_iqr_base_shapes() {
 
 template <class FindFn, class ReportFn>
 inline void st_moe_iqr_case(const MoeIqrShape& sh, const char* dense_row,
-                            FindFn&& find_row, ReportFn&& report_ok) {
+                            FindFn&& find_row, ReportFn&& report_ok,
+                            const RadKernelInfo* multi = nullptr) {
     char nm[240];
     std::snprintf(nm, sizeof nm, "moe_gemm_iqr %s B=%d L=%d run=%lld E=%lld T=%lld N=%lld:%lld "
                   "K=%lld:%lld", sh.what, sh.B, sh.L, (long long)sh.run, (long long)sh.E,
@@ -608,6 +609,64 @@ inline void st_moe_iqr_case(const MoeIqrShape& sh, const char* dense_row,
     if (rq != RAD_OK) { report_ok(nm, false, "rc " + std::to_string(rq)); return; }
     std::vector<uint16_t> y = StDevScope::get_vec<uint16_t>(d_y, (size_t)(Tr * N));
 
+    /* The same cohort through the one-launch mixed-form row. With one cohort and one form, the
+     * two launches must produce the same bytes; this checks the fused row's table slicing and
+     * cohort launch independently of the model's multiple rate cohorts. */
+    const bool multi_form = (sh.B == 2 && sh.L == 15) || ((sh.B == 3 || sh.B == 4) && sh.L == 16);
+    if (multi && multi_form && 2 * Tr <= 3 * E && Nc[0] == Nc[1] && Kc[0] == Kc[1] &&
+        !(E & 1)) {
+        std::vector<const void*> mw, ms;
+        mw.reserve((size_t)E);
+        ms.reserve((size_t)E);
+        for (int64_t q = 0; q < 2; ++q)
+            for (int64_t e = q; e < E; e += 2) {
+                mw.push_back(d_w[(size_t)e]);
+                ms.push_back(d_s[(size_t)e]);
+            }
+        void* d_mw = dv.put_vec(mw);
+        void* d_ms = dv.put_vec(ms);
+        void* d_ym = dv.put_vec(poison);
+        int lrun = 0;
+        for (int64_t r = sh.run; r > 1; r >>= 1) ++lrun;
+        const uint32_t form = (uint32_t)sh.B | (uint32_t)sh.L << 8 | (uint32_t)lrun << 16;
+        std::vector<RadTensor> tmu = {
+            st_tensor(d_a, RAD_I8, { Ma, K }), st_tensor(d_as, RAD_F32, { Ma, nkb }),
+            st_tensor(d_mw, lw[0].dtype, { E, N, K }),
+            st_tensor(d_ms, ls[0].dtype, { E, N, K / 128 }),
+            st_tensor(d_so, RAD_I32, { Tr }), st_tensor(d_of, RAD_I32, { E + 1 }),
+            st_tensor(d_ym, RAD_BF16, { Tr, N }) };
+        tmu[2].stride[0] = 0;
+        tmu[3].stride[0] = 0;
+        std::vector<RadParam> pmu = {
+            st_pi("M", sh.Mtok), st_pi("N", N), st_pi("K", K), st_pi("n_expert", E),
+            st_pi("top_k", top_k), st_pi("group", 128),
+            st_ps("a_order", sh.sorted ? "sorted" : "token"), st_ps("dtype", "i8a8h"),
+            st_pi("parts", sh.parts), st_pi("a_group", 128), st_pi("n_cohorts", 1),
+            st_pi("c0_n", E), st_pi("c0_f", form), st_pi("c1_n", 0), st_pi("c1_f", 0),
+            st_pi("c2_n", 0), st_pi("c2_f", 0), st_pi("c3_n", 0), st_pi("c3_f", 0),
+        };
+        const int rm = st_launch(multi, tmu, pmu, &dv);
+        if (rm != RAD_OK) {
+            report_ok((std::string(nm) + ": multi row").c_str(), false,
+                      "rc " + std::to_string(rm));
+            return;
+        }
+        const std::vector<uint16_t> ym = StDevScope::get_vec<uint16_t>(d_ym, y.size());
+        int64_t mismatch = -1, bad = 0;
+        for (size_t i = 0; i < y.size(); ++i)
+            if (ym[i] != y[i]) {
+                if (mismatch < 0) mismatch = (int64_t)i;
+                ++bad;
+            }
+        report_ok((std::string(nm) + ": multi row byte equality").c_str(), bad == 0,
+                  bad ? std::to_string(bad) + " of " + std::to_string(y.size()) +
+                            " outputs differ, first [" + std::to_string(mismatch / N) + "][" +
+                            std::to_string(mismatch % N) + "] " +
+                            std::to_string(rad_bf16_to_f32(ym[(size_t)mismatch])) + " vs " +
+                            std::to_string(rad_bf16_to_f32(y[(size_t)mismatch]))
+                      : "identical");
+    }
+
     /* The reference, a run's rows at a time through the dense row over the same buffers. */
     std::vector<float> want((size_t)(Tr * N), 0.0f);
     std::vector<uint8_t> live((size_t)(Tr * N), 0);   /* 0: a padding column or a dropped row */
@@ -676,6 +735,222 @@ inline void st_moe_iqr_case(const MoeIqrShape& sh, const char* dense_row,
                                       " vs " + std::to_string(want[(size_t)first]) + ", rms " +
                                       std::to_string(rms)
                                 : "the dense row's to a rounding, rel_l2 " + std::to_string(rel));
+}
+
+/* One launch over three consecutive IQR cohorts, whose forms differ, against the ordinary
+ * per-cohort rows issued in order over the same buffers.  The pointer tables are laid out as the
+ * model declares them: class 0 then class 1 within each cohort. */
+template <class FindFn, class ReportFn>
+inline void st_moe_iqr_multi_case(const char* what, bool sorted, FindFn&& find_row,
+                                  ReportFn&& report_ok, bool mixed = true,
+                                  bool all_decode = false) {
+    std::string nm = std::string("moe_gemm_iqr_multi ") + what;
+    const RadKernelInfo* one = find_row("moe_gemm_iqr");
+    const RadKernelInfo* multi = find_row("moe_gemm_iqr_multi");
+    if (!one || !multi || !one->layout || !one->relayout) {
+        report_ok(nm.c_str(), false, "rows or hooks absent");
+        return;
+    }
+    const int64_t M = all_decode ? 1 : 2, top_k = all_decode ? 2 : 4;
+    constexpr int64_t E = 8, N = 256, run = 128;
+    const int64_t Tr = M * top_k;
+    const int64_t K = all_decode ? 1280 : sorted ? 256 : 640;
+    const int64_t parts = sorted ? 1 : 2, nkb = K / 128;
+    const int64_t cnt[3] = { 2, 4, 2 }, base[3] = { 0, 2, 6 };
+    const int bits[3] = { 2, mixed ? 3 : 2, mixed ? 4 : 2 };
+    const int levels[3] = { 15, mixed ? 16 : 15, mixed ? 16 : 15 };
+    const int64_t count[E] = { 1, all_decode ? 0 : 1, all_decode ? 0 : 2, all_decode ? 0 : 2,
+                               all_decode ? 0 : 1, 0, 1, 0 };
+    std::vector<int32_t> off((size_t)E + 1, 0), sorted_h((size_t)Tr, -1);
+    int64_t live = 0;
+    for (int64_t e = 0; e < E; ++e) {
+        off[(size_t)e] = (int32_t)live;
+        for (int64_t j = 0; j < count[e]; ++j) {
+            sorted_h[(size_t)live] = (int32_t)live;
+            ++live;
+        }
+    }
+    off[E] = (int32_t)live;
+
+    StSplitMix64 rnd(0x4D4F45514D554C54ull ^ (sorted ? 0xD00Dull : 0xBEEFull));
+    static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7 };
+    std::vector<RadParam> lp = {
+        st_pi("N", N), st_pi("K", K), st_pi("N_odd", N), st_pi("K_odd", K),
+        st_pi("group", 128), st_ps("dtype", "i8a8h"), st_pi("parts", parts),
+        st_pi("a_group", 128),
+    };
+    StDevScope dv;
+    std::vector<void*> dw((size_t)E), ds((size_t)E);
+    std::vector<uint32_t> wdt((size_t)E), sdt((size_t)E);
+    for (int64_t e = 0; e < E; ++e) {
+        const int ci = e < base[1] ? 0 : e < base[2] ? 1 : 2;
+        Planes p;
+        rad_enc_clear(&p.enc);
+        rad_enc_copy_str(p.enc.scheme, "trellis");
+        rad_enc_add_plane(&p.enc, "codes", kU[bits[ci]], 1, 1);
+        rad_enc_add_plane(&p.enc, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&p.enc, "trellis", RAD_I8, (int64_t)1 << levels[ci], 1);
+        p.enc.plane[t].block[0] = run;
+        p.enc.plane[t].block[1] = 0;
+        rad_enc_add_table(&p.enc, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&p.enc, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(p.enc.transform, "fwht128");
+        p.size(N, K);
+        const int ic = p.find("codes"), is = p.find("scale"), ia = p.find("trellis");
+        for (int64_t i = 0; i < N; ++i)
+            for (int64_t c = 0; c < K; ++c)
+                rad_store_bits(p.data[(size_t)ic].data() + i * p.row_bytes(ic), bits[ci], c,
+                               (uint32_t)(rnd() & ((1ull << bits[ci]) - 1)));
+        const uint32_t A = (uint32_t)(rnd() & 0xFFFFFFu) | 1u, Bc = (uint32_t)rnd();
+        uint32_t* ab = (uint32_t*)p.data[(size_t)p.find("trellis.mad")].data();
+        ab[0] = A;
+        ab[1] = Bc;
+        for (uint32_t st = 0; st < (1u << levels[ci]); ++st) {
+            const uint32_t h = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
+            p.data[(size_t)ia][st] = (uint8_t)(int8_t)((int)((h & 0xFFu) +
+                ((h >> 8) & 0xFFu) + ((h >> 16) & 0xFFu) + (h >> 24)) - 126);
+        }
+        for (int64_t i = 0; i < N; ++i)
+            ((float*)p.data[(size_t)is].data())[i] =
+                std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4));
+        float* cfp = (float*)p.data[(size_t)p.find("scale.col")].data();
+        for (int64_t g = 0; g < nkb; ++g) cfp[g] = std::ldexp(1.0f, (int)(rnd() % 4) - 1);
+        std::vector<uint8_t> wq, ws;
+        RadLayout lw{}, ls{};
+        int rc = stored(multi, lp, 2, p, { "codes", "trellis", "trellis.mad" }, &wq, &lw);
+        if (rc == RAD_OK) rc = stored(multi, lp, 3, p, { "scale", "scale.col" }, &ws, &ls);
+        if (rc != RAD_OK) {
+            report_ok(nm.c_str(), false, "expert relayout rc " + std::to_string(rc));
+            return;
+        }
+        dw[(size_t)e] = dv.put_vec(wq);
+        ds[(size_t)e] = dv.put_vec(ws);
+        wdt[(size_t)e] = lw.dtype;
+        sdt[(size_t)e] = ls.dtype;
+        if (!dw[(size_t)e] || !ds[(size_t)e]) {
+            report_ok(nm.c_str(), false, "hipMalloc failed");
+            return;
+        }
+    }
+
+    std::vector<void*> ow0(3), ow1(3), os0(3), os1(3);
+    std::vector<const void*> mwp, msp;
+    mwp.reserve((size_t)E);
+    msp.reserve((size_t)E);
+    for (int ci = 0; ci < 3; ++ci) {
+        std::vector<const void*> w0, w1, s0, s1;
+        for (int64_t j = 0; j < cnt[ci]; j += 2) {
+            const size_t e = (size_t)(base[ci] + j);
+            w0.push_back(dw[e]);
+            s0.push_back(ds[e]);
+            mwp.push_back(dw[e]);
+            msp.push_back(ds[e]);
+        }
+        for (int64_t j = 1; j < cnt[ci]; j += 2) {
+            const size_t e = (size_t)(base[ci] + j);
+            w1.push_back(dw[e]);
+            s1.push_back(ds[e]);
+            mwp.push_back(dw[e]);
+            msp.push_back(ds[e]);
+        }
+        ow0[(size_t)ci] = dv.put_vec(w0);
+        ow1[(size_t)ci] = dv.put_vec(w1);
+        os0[(size_t)ci] = dv.put_vec(s0);
+        os1[(size_t)ci] = dv.put_vec(s1);
+        if (!ow0[(size_t)ci] || !ow1[(size_t)ci] || !os0[(size_t)ci] || !os1[(size_t)ci]) {
+            report_ok(nm.c_str(), false, "pointer table allocation failed");
+            return;
+        }
+    }
+    void* dmw = dv.put_vec(mwp);
+    void* dms = dv.put_vec(msp);
+
+    const int64_t Ma = sorted ? Tr : M;
+    std::vector<int8_t> ha((size_t)(Ma * K));
+    std::vector<float> has((size_t)(Ma * nkb));
+    for (auto& v : ha) v = (int8_t)((int)(rnd() % 255) - 127);
+    for (auto& v : has) v = std::ldexp(1.0f + (float)(rnd() % 256) / 256.0f, -7);
+    std::vector<uint16_t> poison((size_t)(Tr * N), rad_f32_to_bf16(123.0f));
+    void* da = dv.put_vec(ha);
+    void* das = dv.put_vec(has);
+    void* dso = dv.put_vec(sorted_h);
+    void* dof = dv.put_vec(off);
+    void* dy1 = dv.put_vec(poison);
+    void* dy2 = dv.put_vec(poison);
+    if (!dmw || !dms || !da || !das || !dso || !dof || !dy1 || !dy2) {
+        report_ok(nm.c_str(), false, "operand allocation failed");
+        return;
+    }
+
+    for (int ci = 0; ci < 3; ++ci) {
+        const size_t e0 = (size_t)base[ci];
+        std::vector<RadTensor> t = {
+            st_tensor(da, RAD_I8, { Ma, K }), st_tensor(das, RAD_F32, { Ma, nkb }),
+            st_tensor(ow0[(size_t)ci], wdt[e0], { cnt[ci] / 2, N, K }),
+            st_tensor(os0[(size_t)ci], sdt[e0], { cnt[ci] / 2, N, nkb }),
+            st_tensor(dso, RAD_I32, { Tr }),
+            st_tensor((int32_t*)dof + base[ci], RAD_I32, { cnt[ci] + 1 }),
+            st_tensor(ow1[(size_t)ci], wdt[e0], { cnt[ci] / 2, N, K }),
+            st_tensor(os1[(size_t)ci], sdt[e0], { cnt[ci] / 2, N, nkb }),
+            st_tensor(dy1, RAD_BF16, { Tr, N }),
+        };
+        for (int i : { 2, 3, 6, 7 }) t[i].stride[0] = 0;
+        std::vector<RadParam> po = {
+            st_pi("M", M), st_pi("N", N), st_pi("K", K), st_pi("n_expert", cnt[ci]),
+            st_pi("top_k", top_k), st_pi("group", 128),
+            st_ps("a_order", sorted ? "sorted" : "token"), st_ps("dtype", "i8a8h"),
+            st_pi("N_odd", N), st_pi("K_odd", K), st_pi("parts", parts), st_pi("a_group", 128),
+        };
+        const int rc = st_launch(one, t, po, &dv);
+        if (rc != RAD_OK) {
+            report_ok(nm.c_str(), false, "ordinary cohort " + std::to_string(ci) +
+                                             " rc " + std::to_string(rc));
+            return;
+        }
+    }
+
+    const int lrun = 7;
+    auto packed = [&](int ci) -> uint32_t {
+        return (uint32_t)bits[ci] | (uint32_t)levels[ci] << 8 | (uint32_t)lrun << 16;
+    };
+    std::vector<RadTensor> tm = {
+        st_tensor(da, RAD_I8, { Ma, K }), st_tensor(das, RAD_F32, { Ma, nkb }),
+        st_tensor(dmw, wdt[0], { E, N, K }), st_tensor(dms, sdt[0], { E, N, nkb }),
+        st_tensor(dso, RAD_I32, { Tr }), st_tensor(dof, RAD_I32, { E + 1 }),
+        st_tensor(dy2, RAD_BF16, { Tr, N }),
+    };
+    tm[2].stride[0] = 0;
+    tm[3].stride[0] = 0;
+    std::vector<RadParam> pm = {
+        st_pi("M", M), st_pi("N", N), st_pi("K", K), st_pi("n_expert", E),
+        st_pi("top_k", top_k), st_pi("group", 128),
+        st_ps("a_order", sorted ? "sorted" : "token"), st_ps("dtype", "i8a8h"),
+        st_pi("parts", parts), st_pi("a_group", 128), st_pi("n_cohorts", 3),
+        st_pi("c0_n", cnt[0]), st_pi("c0_f", packed(0)),
+        st_pi("c1_n", cnt[1]), st_pi("c1_f", packed(1)),
+        st_pi("c2_n", cnt[2]), st_pi("c2_f", packed(2)),
+        st_pi("c3_n", 0), st_pi("c3_f", 0),
+    };
+    const int rm = st_launch(multi, tm, pm, &dv);
+    if (rm != RAD_OK) {
+        report_ok(nm.c_str(), false, "multi rc " + std::to_string(rm));
+        return;
+    }
+    const std::vector<uint16_t> y1 = StDevScope::get_vec<uint16_t>(dy1, (size_t)(Tr * N));
+    const std::vector<uint16_t> y2 = StDevScope::get_vec<uint16_t>(dy2, (size_t)(Tr * N));
+    int64_t bad = 0, first = -1;
+    for (size_t i = 0; i < y1.size(); ++i)
+        if (y1[i] != y2[i]) {
+            if (first < 0) first = (int64_t)i;
+            ++bad;
+        }
+    report_ok(nm.c_str(), bad == 0,
+              bad ? std::to_string(bad) + " of " + std::to_string(y1.size()) +
+                        " outputs differ, first [" + std::to_string(first / N) + "][" +
+                        std::to_string(first % N) + "] " +
+                        std::to_string(rad_bf16_to_f32(y2[(size_t)first])) + " vs " +
+                        std::to_string(rad_bf16_to_f32(y1[(size_t)first]))
+                  : "byte-identical to the ordinary cohort rows");
 }
 
 #endif  /* RAD_HAVE_HIP */

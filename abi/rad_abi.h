@@ -455,9 +455,17 @@ typedef struct RadParamSpec {
 /* RAD_OPD_WTAB is a weight operand whose issue names a run of weights (a MoE layer's experts);
  * the kernel is handed a device array of pointers. It is a separate role, not a flag on
  * RAD_OPD_WEIGHT, so a tool reading the schema knows the operand is not one plane it can describe
- * with one shape: see RAD_WTAB in rad_runtime.h. */
+ * with one shape: see RAD_WTAB in rad_runtime.h.
+ *
+ * RAD_OPD_WTAB_MIX is the same pointer table when its entries deliberately carry different
+ * plugin-private dtypes (IQR forms of different code widths). Their logical shape and stride still
+ * agree; the kernel reads the form from its own metadata instead of entry zero's dtype. */
 enum { RAD_OPD_IN = 0, RAD_OPD_OUT = 1, RAD_OPD_INOUT = 2, RAD_OPD_WEIGHT = 3,
-       RAD_OPD_WTAB = 4 };
+       RAD_OPD_WTAB = 4, RAD_OPD_WTAB_MIX = 5 };
+
+static inline int rad_opd_is_wtab(int role) {
+    return role == RAD_OPD_WTAB || role == RAD_OPD_WTAB_MIX;
+}
 
 typedef struct RadOperandSpec {
     const char* name;      /* for diagnostics: "x", "w_gate", "out" */

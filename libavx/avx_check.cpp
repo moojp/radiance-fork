@@ -191,7 +191,7 @@ static bool intact(const Prepared& pr, bool side_a, const char* who, const Case&
             ok = false;
         }
         const bool input = o.role == RAD_OPD_IN || o.role == RAD_OPD_WEIGHT ||
-                           o.role == RAD_OPD_WTAB;
+                           rad_opd_is_wtab(o.role);
         if (input && g.size() && std::memcmp(g.data(), o.master.data(), g.size()) != 0) {
             std::printf("  FAIL %-20s %s\n       %s changed its input operand %d (%s)\n", c.op,
                         case_str(c).c_str(), who, (int)i, name(i));

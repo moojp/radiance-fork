@@ -201,7 +201,8 @@ static bool is_expert_iqr_row(const char* name) {
 /* libhalo's grouped IQR GEMM (31a): canonical expert planes need the row's layout hooks, so the row loop
  * checks the hooks are there and skips the run; check_moe_iqr_numerics() (31a2) runs it by value. */
 static bool is_moe_gemm_iqr_row(const char* name) {
-    return name && (!std::strcmp(name, "moe_gemm_iqr") || !std::strcmp(name, "moe_gemm_iqr_mod4"));
+    return name && (!std::strcmp(name, "moe_gemm_iqr") || !std::strcmp(name, "moe_gemm_iqr_mod4") ||
+                    !std::strcmp(name, "moe_gemm_iqr_multi"));
 }
 
 /* The dense IQR rows: libr3d's scalar row and the two lane-layout rows ported from libhalo (20b, 20c). Each carries
@@ -290,6 +291,11 @@ static void check_table() {
              * the inverse must give the planes back (r3dh_bf16x12_layout.cpp). */
             if (!k->layout || !k->relayout || !k->unrelayout)
                 fail("row '%s' lacks its bf16x12 weight hooks", k->name);
+        } else if (!std::strcmp(k->name, "logits_gemm_ggml_q8") ||
+                   !std::strcmp(k->name, "embed_lookup_ggml_q8")) {
+            /* GGUF-native blocks use the reversible shared hook trio (lq_ggml_layout.h). */
+            if (!k->layout || !k->relayout || !k->unrelayout)
+                fail("row '%s' lacks its GGML native-block hooks", k->name);
         } else if (!std::strcmp(k->name, "gemm_i8a8_row")) {
             /* The container-form row: the identity layout hook (r3dh_rad_layout_i8_rowmajor)
              * describes the stored row-major plane as it lies, so there is no relayout and no
@@ -400,8 +406,8 @@ static void check_reference_schemas() {
     auto ra = (const RadOpSchema* (*)(int))dlsym(h, "rad_kernel_schema_at");
     if (!rc || !ra) { skip("%s declares no schemas", path.c_str()); return; }
 
-    static const char* kRole[] = { "in", "out", "inout", "weight", "wtab" };
-    auto role_name = [](int r) { return (r >= 0 && r <= 4) ? kRole[r] : "?"; };
+    static const char* kRole[] = { "in", "out", "inout", "weight", "wtab", "wtab-mixed" };
+    auto role_name = [](int r) { return (r >= 0 && r <= 5) ? kRole[r] : "?"; };
     int mismatches = 0, compared = 0;
     for (int i = 0; i < schemas(); ++i) {
         const RadOpSchema* mine = schema_at(i);
@@ -14179,8 +14185,18 @@ static void check_moe_iqr_numerics() {
      * runs, so part two starts at row 2304 inside a run (moe_parts_fit's DS41 exception). */
     shapes.push_back({ "deepseek gate/up", 2, 15, 512, 6, 6, 1, 4608, 4608, 5120, 5120, 2, false, 0 });
     shapes.push_back({ "deepseek down", 2, 15, 1024, 6, 6, 1, 5120, 5120, 2304, 2304, 1, true, 0 });
+    shapes.push_back({ "small E decode gate/up", 2, 15, 128, 8, 4, 2, 256, 256, 1280, 1280,
+                       2, false, 0 });
+    shapes.push_back({ "small E decode gate/up, dropped slots", 2, 15, 128, 8, 4, 2, 256, 256,
+                       1280, 1280, 2, false, 2 });
+    const RadKernelInfo* multi = find_row("moe_gemm_iqr_multi");
     for (const MoeIqrShape& sh : shapes)
-        st_moe_iqr_case(sh, "gemm_nt_q_iqr_m64", find_row, report_ok);
+        st_moe_iqr_case(sh, "gemm_nt_q_iqr_m64", find_row, report_ok, multi);
+    st_moe_iqr_multi_case("token, mixed 2/3/4-bit", false, find_row, report_ok);
+    st_moe_iqr_multi_case("sorted, mixed 2/3/4-bit", true, find_row, report_ok);
+    st_moe_iqr_multi_case("token, same form across cohorts", false, find_row, report_ok, false);
+    st_moe_iqr_multi_case("token, all cohorts in decode band", false, find_row, report_ok, true,
+                          true);
 #endif
 }
 
@@ -16323,6 +16339,10 @@ static void check_rows_against_libref() {
     static const RefRowCase cases[] = {
         { "quant_act_fp8_g32", "M=64 n=4096", 0 },
         { "quant_act_fp8_g32", "M=7 n=1184", 0 },
+        { "swiglu_clamped_had_quant_i8g_bf16",
+          "M=15 n=2304 group=128 limit=10 dtype=bf16", 0 },
+        { "swiglu_clamped_had_quant_i8g_bf16",
+          "M=7 n=128 group=128 limit=10 dtype=bf16", 0 },
         { "ds41_attn_sparse_sink_d512_bf16",
           "M=4 heads=32 dim=512 window=128 ratio=0 topk=0", 0 },
         { "ds41_attn_sparse_sink_d512_bf16",

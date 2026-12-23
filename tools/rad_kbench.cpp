@@ -955,7 +955,7 @@ Registry::RowFilter weight_filter(const KfCase& c, const RadOpSchema* schema) {
         for (size_t k = 0; k < c.opd.size(); ++k) {
             const KfOperand& d = c.opd[k];
             if (d.absent || !d.has_enc) continue;
-            if (d.role != RAD_OPD_WEIGHT && d.role != RAD_OPD_WTAB) continue;
+            if (d.role != RAD_OPD_WEIGHT && !rad_opd_is_wtab(d.role)) continue;
             RadTensor pt[RAD_ENC_MAX_PLANES];
             const int n = (int)std::min<size_t>(d.sel.size(), RAD_ENC_MAX_PLANES);
             for (int j = 0; j < n; ++j) {
@@ -1495,7 +1495,7 @@ bool Replay::draw_case(const KfCase& c, std::vector<Drawn>* in, std::string* why
             }
             continue;
         }
-        if (d.role == RAD_OPD_WTAB && d.has_enc && !d.undrawn) {
+        if (rad_opd_is_wtab(d.role) && d.has_enc && !d.undrawn) {
             auto bytes = std::make_shared<Bytes>();
             if (kf_draw_table(d, k, bytes.get(), why) != RAD_OK) {
                 *why = enc_name(d.enc) + ": " + *why;
@@ -1530,7 +1530,7 @@ static bool lays_out_weight(const KernelRow* row, const Geometry& g, const KfCas
     if (!info || !info->layout) return false;
     for (size_t k = 0; k < c.opd.size(); ++k) {
         const KfOperand& d = c.opd[k];
-        if (d.absent || (d.role != RAD_OPD_WEIGHT && d.role != RAD_OPD_WTAB) || !d.has_enc)
+        if (d.absent || (d.role != RAD_OPD_WEIGHT && !rad_opd_is_wtab(d.role)) || !d.has_enc)
             continue;
         RadTensor pt[RAD_ENC_MAX_PLANES];
         const int n = (int)d.sel.size();
@@ -1697,7 +1697,7 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
                     continue;
                 }
                 Bytes laid;
-                if (c.opd[k].role == RAD_OPD_WTAB &&
+                if (rad_opd_is_wtab(c.opd[k].role) &&
                     !lay_out_table(c, k, schema, run, &laid, &t[k])) {
                     ++st_.skipped; release(); return;
                 }
@@ -1717,7 +1717,7 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
             /* Host: weights laid out in place, written operands copied, inputs shared. */
             for (size_t k = 0; k < n_opd; ++k) {
                 if (c.opd[k].absent || !in[k].bytes) continue;
-                if (c.opd[k].role == RAD_OPD_WEIGHT || c.opd[k].role == RAD_OPD_WTAB) {
+                if (c.opd[k].role == RAD_OPD_WEIGHT || rad_opd_is_wtab(c.opd[k].role)) {
                     Bytes laid;
                     const bool ok = c.opd[k].role == RAD_OPD_WEIGHT
                                         ? lay_out(c, k, schema, run, in[k], &laid, &t[k])
@@ -2009,7 +2009,7 @@ int Replay::record_case(const KfCase& base, KfCase* out, std::string* why, bool*
         if (d.absent || !in[k].bytes) continue;
         t[k] = host_tensor(d, in[k].bytes->data());
         const int role = schema->operands[k].role;
-        if (role == RAD_OPD_WEIGHT || role == RAD_OPD_WTAB) {
+        if (role == RAD_OPD_WEIGHT || rad_opd_is_wtab(role)) {
             Bytes laid;
             const bool ok = role == RAD_OPD_WEIGHT
                                 ? lay_out(base, k, schema, run, in[k], &laid, &t[k])
@@ -2204,7 +2204,7 @@ int Replay::record_rows() {
                     d.idx_max = sh[k].idx_max;
                     d.idx_const = sh[k].idx_const;
                     d.fill_chunk = sh[k].fill_chunk;
-                    if (d.role == RAD_OPD_WEIGHT || d.role == RAD_OPD_WTAB) {
+                    if (d.role == RAD_OPD_WEIGHT || rad_opd_is_wtab(d.role)) {
                         if (d.absent != b.absent || d.dtype != b.dtype || d.shape != b.shape) {
                             weights_kept = false;
                             break;
@@ -3122,7 +3122,7 @@ int main(int argc, char** argv) {
                  * of a run shares one (the container's fixed-stride addressing requires it), and
                  * the replay draws each expert's planes from it (kf_draw_table). */
                 for (size_t k = 0; k < kop.size() && k < sh.size(); ++k) {
-                    if (kop[k].role != RAD_OPD_WTAB || kop[k].absent) continue;
+                    if (!rad_opd_is_wtab(kop[k].role) || kop[k].absent) continue;
                     for (size_t wi = 0; wi < o.weights.size() && wi < o.weight_opd.size(); ++wi) {
                         if (o.weight_opd[wi] != (int)k) continue;
                         const rad_weight h = o.weights[wi];
@@ -3293,7 +3293,7 @@ int main(int argc, char** argv) {
                             break;
                         }
                         continue;
-                    } else if (role == RAD_OPD_WTAB) {
+                    } else if (rad_opd_is_wtab(role)) {
                         /* A weight table, stacked [n_expert, ...]: each expert's selected planes
                          * from the container, decoded as the reference reads them, or drawn when
                          * recording or when an expert is missing (a declaration wider than the

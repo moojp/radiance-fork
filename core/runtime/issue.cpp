@@ -257,7 +257,7 @@ int Ctx::bind_weight_tables() {
             const OpInfo& op = P.ops[oi];
             if (!op.schema || op.weights.size() != op.weight_opd.size()) continue;
             for (int p = 0; p < op.schema->n_operands; ++p) {
-                if (op.schema->operands[p].role != RAD_OPD_WTAB) continue;
+                if (!rad_opd_is_wtab(op.schema->operands[p].role)) continue;
                 int64_t cnt = 0;
                 for (int opd : op.weight_opd) cnt += opd == p;
                 total += align_up(cnt * (int64_t)sizeof(void*), kWtabAlign);
@@ -278,7 +278,7 @@ int Ctx::bind_weight_tables() {
         const OpInfo& op = P.ops[oi];
         if (!op.schema || op.weights.size() != op.weight_opd.size()) continue;
         for (int p = 0; p < op.schema->n_operands; ++p) {
-            if (op.schema->operands[p].role != RAD_OPD_WTAB) continue;
+            if (!rad_opd_is_wtab(op.schema->operands[p].role)) continue;
             rad_weight lo = 0, hi = 0;
             int64_t    cnt = 0;
             for (size_t k = 0; k < op.weights.size(); ++k) {
@@ -377,6 +377,9 @@ int Ctx::resolve_weight_table(rad_op h, int operand, rad_weight first, int64_t n
 
 int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
     const RadTensor& e0 = w_tmpl_[t.first];
+    const RadOpSchema* schema = program_->ops[h].schema;
+    const bool mixed = schema && operand >= 0 && operand < schema->n_operands &&
+                       schema->operands[operand].role == RAD_OPD_WTAB_MIX;
     const bool wt_time = g_dbg_issue && rank() == 0;   /* one thread accumulates */
     const auto t_wt0 = wt_time ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
@@ -401,15 +404,16 @@ int Ctx::table_refresh(rad_op h, int operand, WeightTable& t) {
         for (int64_t e = 0; e < t.n; ++e) {
             const rad_weight w = (rad_weight)(t.first + e);
             const RadTensor& te = w_tmpl_[w];
-            if (te.dtype != e0.dtype || te.rank != e0.rank)
+            if ((!mixed && te.dtype != e0.dtype) || te.rank != e0.rank)
                 return abort_step_msg(h, RAD_E_SHAPE,
                                       fmt("operand %d is a weight table whose entry %lld ('%s') "
                                           "is %s rank %u while entry 0 ('%s') is %s rank %u; every "
-                                          "entry of one table must have the same dtype and shape",
+                                          "entry of one table must have the same %s",
                                           operand, (long long)e, program_->weights[w].name.c_str(),
                                           rad_dtype_name(te.dtype), te.rank,
                                           program_->weights[t.first].name.c_str(),
-                                          rad_dtype_name(e0.dtype), e0.rank));
+                                          rad_dtype_name(e0.dtype), e0.rank,
+                                          mixed ? "shape" : "dtype and shape"));
             for (uint32_t d = 0; d < te.rank; ++d)
                 if (te.shape[d] != e0.shape[d] || te.stride[d] != e0.stride[d])
                     return abort_step_msg(h, RAD_E_SHAPE,
@@ -1374,7 +1378,7 @@ void Ctx::haz_note(const OpPlan& p, const IssuePlan& ip, const RadTensor* t, int
         const int role = sc->operands[i].role;
         if (role == RAD_OPD_WEIGHT) continue;
         const uintptr_t lo = (uintptr_t)tt.data;
-        if (role == RAD_OPD_WTAB) {
+        if (rad_opd_is_wtab(role)) {
             /* The pointer array itself; the experts it names are weights. */
             if (tt.rank < 1 || tt.shape[0] <= 0) { o.opaque = true; break; }
             rd[n_rd++] = { lo, lo + (uintptr_t)tt.shape[0] * sizeof(void*) };

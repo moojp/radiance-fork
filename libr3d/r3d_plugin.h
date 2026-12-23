@@ -307,6 +307,8 @@ int halo_rad_unrelayout_moe_w4_mod4(const RadParam* p, int n_p, int operand, con
 int r3dh_rad_moe_gemm_iqr(const RadArgs* a, RadStream s);
 int64_t r3dh_rad_moe_gemm_iqr_scratch(const RadArgs* a);
 int r3dh_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s);
+int r3dh_rad_moe_gemm_iqr_multi(const RadArgs* a, RadStream s);
+int r3d_shape_moe_iqr_multi(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int r3dh_rad_layout_moe_iqr_mod4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                                  const int* sel, const RadTensor* pl, int n, RadLayout* out);
 int r3dh_rad_relayout_moe_iqr_mod4(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
@@ -377,6 +379,7 @@ extern "C" int r3d_rad_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStrea
 int r3d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s);
 /* --- r3dh_gated_quant.hip (libhalo's kernel, r3dh_ renamed): the same op at group 128 for any n % 128. */
 extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream s);
+extern "C" int r3dh_rad_swiglu_clamped_had_quant_i8g(const RadArgs* a, RadStream s);
 
 /* --- rmsnorm_quant_i8 lives in libgeneric/gen_rmsnorm_quant_i8.hip. */
 /* --- r3d_rmsnorm_had_quant_i8g.hip: the RMS norm, a 128-wide Hadamard, then per-group int8. */
@@ -909,6 +912,8 @@ extern "C" int r3d_relayout_gemm_nt_q_w2a8(const RadParam*, int, int, const RadE
  * the band the engine declares is the band kbench fills. */
 int r3d_rad_logits_gemm_bf16     (const RadArgs* a, RadStream s);
 int r3d_rad_logits_gemm_i8       (const RadArgs* a, RadStream s);
+int r3d_rad_logits_gemm_ggml_q8  (const RadArgs* a, RadStream s);
+int r3d_rad_embed_lookup_ggml_q8 (const RadArgs* a, RadStream s);
 extern "C" int r3d_layout_i8_logits(const RadParam*, int, int, const RadEncoding*,
                                     const int*, const RadTensor*, int, RadLayout*);
 extern "C" int r3d_relayout_i8_logits(const RadParam*, int, int, const RadEncoding*,
@@ -926,6 +931,8 @@ int r3d_rad_gemm_nt_bf16_m64      (const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_q_w8a8_m64   (const RadArgs* a, RadStream s);
 int r3d_rad_gemm_nt_q_i8a8       (const RadArgs* a, RadStream s);
 int r3d_shape_logits_gemm_bf16  (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_logits_gemm_ggml  (const RadParam*, int, int, RadOpdDesc*);
+int r3d_shape_embed_lookup_ggml (const RadParam*, int, int, RadOpdDesc*);
 
 /* --- r3d_model_bf16.hip: the fused MLP activation and the fused norm-quantiser --- */
 /* --- r3dh_model_act.hip: libhalo's logit_softcap (bf16 and f32 legs) and gelu_mul, renamed. */

@@ -484,7 +484,7 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
             if (mx && layer == &m.dsp.st[0]) {
                 CHECK(layer->expert_order.empty());
                 CHECK(moe.op_hq != 0);
-                CHECK(moe.gq_exp.op_quant != 0);
+                CHECK_EQ(moe.gq_exp.op_quant != 0, !moe.gq_exp.clamped_fused);
                 CHECK_EQ(moe.gin_g, rad::arch::RAD_MX_GROUP);
                 continue;
             }
@@ -495,7 +495,7 @@ TEST(ds41_mixed_experts_keep_corrections_and_checkpoint_ids_together) {
             }
             REQUIRE_EQ(moe.cohorts.size(), (size_t)3);
             CHECK(moe.op_hq != 0);
-            CHECK(moe.gq_exp.op_quant != 0);
+            CHECK_EQ(moe.gq_exp.op_quant != 0, !moe.gq_exp.clamped_fused);
             const int per = 72 / world;
             const int per_rate = per / 3;
             for (int i = 0; i < per; ++i) {
@@ -889,13 +889,16 @@ TEST(ds41_query_quantiser_reuse_obeys_input_rotation_group_and_intervening_write
             const auto& layers = pass ? d.st : m.layers;
             for (const auto& l : layers) {
                 const bool idx = indexed && l.i_score;
-                const bool fused = !idx && !refused;
+                const bool fused = !refused;
                 CHECK_EQ(l.qb_f != 0, fused);
                 CHECK_EQ(l.reuse_kv, !unrotated && (!pass || !same_width));
                 CHECK_EQ(l.reuse_qb, idx);
+                CHECK_EQ(l.reuse_iq, idx && fused);
                 CHECK_EQ(count(pass, l.q_an), fused ? 0 : 1);
                 CHECK_EQ(count(pass, m.qops.at(l.kv_g).op), l.reuse_kv ? 0 : 1);
                 CHECK_EQ(count(pass, m.qops.at(l.q_b).op), fused || idx ? 0 : 1);
+                if (idx)
+                    CHECK_EQ(count(pass, m.qops.at(l.i_q).op), fused ? 0 : 1);
                 if (fused) {
                     CHECK_EQ(count(pass, l.qb_f), 1);
                     CHECK_EQ(pint(b.op_of(l.qb_f), "group"), wide ? 256 : 128);
