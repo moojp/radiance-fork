@@ -19,6 +19,7 @@
 #include <cstring>
 #include "r4d_ar_wide.h"
 #include "r4d_ar_hc.h"      // the gather and hc write words, shared with the two-rank fused forms
+#include "r4d_ar_wres.h"    // wide-residual write words (NemoChonk)
 #include <stdexcept>
 #include <string>
 
@@ -951,4 +952,154 @@ void r4d_ar_oneshot_6rank_exact(long peer_scratch0, long peer_scratch1, long pee
   /* No link gate at six ranks: the row answers 1, the engine releases by barrier. */
   ar_wide_launch<6>(ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride16, inp, out, n_elem,
                     dtype, rank, stream, nblocks, nthreads, drain, acq, pub, 0L, 0L);
+}
+
+// Four-rank exact one-shot push all-reduce fused with NemoChonk's wide-residual write port (and
+// optional local bf16 u + u2 combine before push). Shares the exact same sequence counter,
+// (parity, source) slots and 2*s flag space as r4d_ar_wres_write_4rank_coded, so small decode
+// and verify steps pay ONE PCIe handshake instead of two while prefill stays on coded two-shot.
+template <int WS, class CH>
+__global__ void r4d_ar_wres_write_wide_kernel(
+    const int4* __restrict__ u4, const int4* __restrict__ u2_4,
+    R4DArWidePeers<int4, WS - 1> peers, const int4* __restrict__ my_base,
+    unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
+    const void* __restrict__ wl, const void* __restrict__ rl, unsigned short* __restrict__ s_buf,
+    int n16, int n, int ns, long sld, int wbf16, long wst, int rbf16, long rst, float mf,
+    int slot_stride16, int rank, int drain, int acq, int pub,
+    long long* gate, unsigned int* gate_ctr) {
+  constexpr int NPEERS = WS - 1;
+  if (CH::on) r4d_chain_wait();
+
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
+  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int parity = (int)s_slot;
+
+  const int w = (n16 + nb - 1) / nb;
+  const int start = b * w;
+  int end = start + w; if (end > n16) end = n16;
+
+  int4* ps[NPEERS];
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    ps[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride16;
+
+  for (int k = start + tid; k < end; k += nt) {
+    const int4 v = r4d_ar_wres_u_word(u4, u2_4, k);
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) ps[p][k] = v;
+  }
+
+  R4dArWresCoeff wc;
+  r4d_ar_wres_load_coeffs(wl, rl, ns, wbf16, wst, rbf16, rst, mf, wc);
+
+  // Pre-load S into registers during the PCIe RTT when each thread owns at most one word.
+  const int wpr = n >> 3;
+  const int k_one = start + tid;
+  const bool one_word = (end - start <= nt);
+  R4dArWresPre pre;
+  if (one_word && k_one < end) {
+    const int row = k_one / wpr, i0 = (k_one - row * wpr) * 8;
+    r4d_ar_wres_pre_load(s_buf, row, i0, n, ns, sld, pre);
+  }
+
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub);
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+
+  const int4* src[WS];
+#pragma unroll
+  for (int r = 0; r < WS; ++r)
+    src[r] = (r == rank) ? nullptr
+                         : (my_base + ((size_t)parity * WS + r) * (size_t)slot_stride16);
+
+  auto fold_word = [&](int k) -> int4 {
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+#pragma unroll
+    for (int r = 0; r < WS; ++r) {
+      const int4 v = (r == rank) ? r4d_ar_wres_u_word(u4, u2_4, k) : src[r][k];
+      const uint32_t ww[4] = { (uint32_t)v.x, (uint32_t)v.y, (uint32_t)v.z, (uint32_t)v.w };
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        acc[2 * q]     += arw_bf((unsigned short)(ww[q] & 0xFFFFu));
+        acc[2 * q + 1] += arw_bf((unsigned short)(ww[q] >> 16));
+      }
+    }
+    uint32_t o[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+      o[q] = (uint32_t)arw_rne(acc[2 * q]) | ((uint32_t)arw_rne(acc[2 * q + 1]) << 16);
+    return make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
+  };
+
+  if (one_word) {
+    if (k_one < end) {
+      const int row = k_one / wpr, i0 = (k_one - row * wpr) * 8;
+      r4d_ar_wres_apply(s_buf, row, i0, n, ns, sld, fold_word(k_one), wc, pre);
+    }
+  } else {
+    for (int k = start + tid; k < end; k += nt) {
+      const int row = k / wpr, i0 = (k - row * wpr) * 8;
+      r4d_ar_wres_word(s_buf, row, i0, n, ns, sld, fold_word(k), wc);
+    }
+  }
+  if (CH::on) r4d_chain_done();
+}
+
+extern "C" void r4d_ar_wres_write_4rank_oneshot(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, long nthreads,
+    long drain, long acq, long pub, long gate, long gate_ctr, long chain) {
+  constexpr int WS = 4;
+  constexpr int NPEERS = 3;
+  const long n16_l = (M * n) / 8;
+  if (n16_l <= 0 || n16_l > slot_stride16)
+    throw std::runtime_error("ar_wres_write_4rank_oneshot: message exceeds scratch slot");
+  const int n16 = (int)n16_l;
+  int nb = (int)nblocks;
+  if (nb < 1) nb = R4D_AR_NB_DESIGN;
+  if (nb > n16) nb = n16;
+  if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+  int nt = (int)nthreads;
+  if (nt < 64) nt = 64;
+  if (nt > 1024) nt = 1024;
+
+  const long ps_arr[3] = { peer_scratch0, peer_scratch1, peer_scratch2 };
+  const long pf_arr[3] = { peer_flags0, peer_flags1, peer_flags2 };
+  R4DArWidePeers<int4, NPEERS> peers{};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!ps_arr[i] || !pf_arr[i])
+      throw std::runtime_error("ar_wres_write_4rank_oneshot: null peer scratch/flag pointer");
+    peers.scratch[i] = (int4*)ps_arr[i];
+    peers.flags[i]   = (unsigned int*)pf_arr[i];
+    peers.rank[i]    = (i < (int)rank) ? i : i + 1;
+  }
+
+  const long slot_bytes = 2L * WS * slot_stride16 * 16;
+  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  r4d_ar_check_extent(my_scratch, slot_bytes, "ar_wres_write_4rank_oneshot", "my_scratch");
+  r4d_ar_check_extent(my_flags, flag_bytes, "ar_wres_write_4rank_oneshot", "my_flags");
+  r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+                      "ar_wres_write_4rank_oneshot", "seq_ctrs");
+  for (int i = 0; i < NPEERS; ++i) {
+    r4d_ar_check_extent(ps_arr[i], slot_bytes, "ar_wres_write_4rank_oneshot", "peer scratch");
+    r4d_ar_check_extent(pf_arr[i], flag_bytes, "ar_wres_write_4rank_oneshot", "peer flags");
+  }
+
+  hipStream_t st = (hipStream_t)stream;
+#define R4D_ARWW4_EMIT(CH_)                                                                       \
+  r4d_ar_wres_write_wide_kernel<WS, CH_><<<nb, nt, 0, st>>>(                                      \
+      (const int4*)u, (const int4*)u2, peers, (const int4*)my_scratch,                            \
+      (unsigned int*)my_flags, (unsigned int*)seq_ctrs,                                           \
+      (const void*)wl, (const void*)rl, (unsigned short*)s_buf,                                   \
+      n16, (int)n, (int)ns, sld, (int)wbf16, wst, (int)rbf16, rst, (float)mf,                     \
+      (int)slot_stride16, (int)rank, (int)drain, (int)acq, (int)pub,                              \
+      (long long*)gate, (unsigned int*)gate_ctr)
+  if (chain) R4D_ARWW4_EMIT(r4dchain); else R4D_ARWW4_EMIT(R4dUnchained);
+#undef R4D_ARWW4_EMIT
 }

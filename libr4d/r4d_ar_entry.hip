@@ -182,6 +182,15 @@ extern "C" void r4d_ar_wres_write_4rank_coded(
     double mf, long rank, long stream, long nblocks, long nthreads,
     long drain, long acq, long pub, long gate, long gate_ctr, long chain);
 
+extern "C" void r4d_ar_wres_write_4rank_oneshot(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2,
+    long peer_flags0, long peer_flags1, long peer_flags2,
+    long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long u, long u2, long wl, long rl, long s_buf,
+    long M, long n, long ns, long sld, long wbf16, long wst, long rbf16, long rst,
+    double mf, long rank, long stream, long nblocks, long nthreads,
+    long drain, long acq, long pub, long gate, long gate_ctr, long chain);
+
 extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     const ArInst* in = (const ArInst*)(a ? a->instance : nullptr);
     if (!in) return RAD_E_STATE;
@@ -231,6 +240,30 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     if (nb > in->max_blocks) nb = in->max_blocks;
     if (nb < 1) nb = 1;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
+    /* Decode/verify fast path: exact one-shot push cuts two PCIe handshakes to one when the
+     * whole message fits the scratch slot and stays small enough for latency to dominate bytes. */
+    const long oneshot_cap = 131072L;
+    const long total_words16 = (long)(M * n / 8);
+    if (M * n <= oneshot_cap && total_words16 <= in->slot16) {
+        int nb1 = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(total_words16, in->nb_cap);
+        if (nb1 > in->max_blocks) nb1 = in->max_blocks;
+        if (nb1 < 1) nb1 = 1;
+        traffic_uncounted_rank();
+        RAD_AR_TRY("ar_wres_write_4rank_oneshot",
+            r4d_ar_wres_write_4rank_oneshot(
+                in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                r4d_addr(u), u2 ? r4d_addr(u2) : 0L,
+                r4d_addr(wl), r4d_addr(rl), r4d_addr(st),
+                (long)M, (long)n, (long)ns, (long)sld,
+                wl->dtype == RAD_BF16 ? 1L : 0L, wst,
+                rl->dtype == RAD_BF16 ? 1L : 0L, rst,
+                mf, in->rank, (long)(uintptr_t)s, nb1, cfgv.nthreads,
+                cfgv.drain, cfgv.acq, cfgv.pub, early,
+                early ? in->gate_ctr : 0L, chain));
+        return early ? RAD_LINK_ENDED : RAD_OK;
+    }
     for (long r0 = 0; r0 < M; r0 += rows_w) {
         const long mm = (M - r0 < rows_w) ? (M - r0) : rows_w;
         const long ew = (r0 + mm < M) ? 0L : early;
