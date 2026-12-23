@@ -166,6 +166,25 @@ static inline int cfg_for(const RadArgs* a, long long K, long long M, long long 
         }
     }
     const int bound = block_bound(br, out->mb, out->npw);
+#ifndef HALO_NO_BF16_STRIDE_SPLIT
+    /* BF16 WMMA GEMM (unit == 16, BR_FLAT) stride-conflict split-K on libhalo APUs (gfx115x):
+     * When row stride in bytes (2*K) is a multiple of 2 KiB / 4 KiB (K % 1024 == 0) and
+     * n_tiles >= 64 (N > 1008, i.e. >= 1024 for 16-aligned N), lockstep K walks across rows and
+     * blocks alias onto 1-2 of the 16 256-byte memory channels and thrash the 8-way L0 cache
+     * (~30-50 GB/s instead of ~200 GB/s).
+     * Splitting K into 16 slices (K % 2048 == 0) or 8 slices (K % 1024 == 0) spreads concurrent
+     * waves across memory channels while preserving ascending-K accumulation within each slice
+     * and ascending slice reduction. K % 8192 == 0 is excluded because K/16 is then a 1 KiB
+     * multiple and re-aliases onto 4 channels. Placed in cfg_for (for wv == 1) so gemm_bf16_nt_m64
+     * and gemm_bf16_nt_tiled always select the exact same SK and remain byte-identical. libr3d
+     * opts out via HALO_NO_BF16_STRIDE_SPLIT (discrete GDDR6 + Infinity Cache). */
+    if (!sk_pin && c->sk <= 0 && out->wv == 1 && br == BR_FLAT && unit == 16 &&
+        n_tiles >= 64 && (K % 1024 == 0) && (K % 8192 != 0)) {
+        const int want = (K % 2048 == 0) ? 16 : 8;
+        if (want * 32 <= bound && (K % ((long long)want * 64) == 0))
+            sk_pin = want;
+    }
+#endif
     if (sk_pin && (out->wv * sk_pin * 32 > bound ||
                    (unit > 0 && (K % ((long long)sk_pin * unit)))))
         sk_pin = 0;

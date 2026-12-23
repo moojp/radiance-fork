@@ -191,6 +191,142 @@ __global__ __launch_bounds__(1024) void halo_r4dchain_gemm_bf16_nt_m64(
   halo_gemm_bf16_nt_m64_body<MT, true>(A, W, C, M, K, N, WV, SK);
 }
 
+#ifndef HALO_NO_BF16_STRIDE_SPLIT
+// ---- Coalesced split-K path for 2 KiB / 4 KiB stride-conflict K (K % 1024 == 0, SK in {8, 16}) ----
+// When row stride in bytes (2*K) is a multiple of 2048/4096 B, 16-row direct 32-byte loads in a
+// wave alias onto one 8-way L0 set and lockstep K steps stall on 1-2 memory channels. Here each
+// split-K wave stages 16 rows x 64 bf16 (128-byte coalesced cache lines, 8 threads/row) through a
+// private 2 KiB XOR-swizzled LDS tile (zero bank conflicts, zero __syncthreads() inside the K
+// loop), accumulating in the exact same ascending-K WMMA order and reducing splits in ascending
+// order from 0.f -- byte-identical to halo_gemm_bf16_nt_m64_body and halo_gemm_bf16_nt_tiled.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1151__)
+#define HALO_GEMM_M64_COAL_WAVES HALO_WAVES(8)
+#else
+#define HALO_GEMM_M64_COAL_WAVES HALO_WAVES(4)
+#endif
+
+__device__ __forceinline__ int halo_m64_swz8(int r, int c8) { return c8 ^ (r & 7); }
+
+__device__ __forceinline__ void halo_m64_load16x64(
+    const unsigned short* base, unsigned uK, int row0, int lim, unsigned k0,
+    int lr, int lc, halo_u4v out[4]) {
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    int gr = row0 + r * 4 + lr;
+    if (gr >= lim) gr = lim - 1;
+    const unsigned off = (unsigned)gr * uK + k0 + (unsigned)(lc * 8);
+    out[r] = *((halo_gu4)(base + off));
+  }
+}
+
+__device__ __forceinline__ void halo_m64_store16x64(
+    unsigned short* sbuf, const halo_u4v in[4], int lr, int lc) {
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const int rr = r * 4 + lr;
+    *(halo_u4v*)(sbuf + rr * 64 + halo_m64_swz8(rr, lc) * 8) = in[r];
+  }
+}
+
+__device__ __forceinline__ v16bf halo_m64_frag_s(const unsigned short* sbuf, int r16, int s) {
+  union { halo_u4v w[2]; v16bf f; } u;
+  u.w[0] = *(const halo_u4v*)(sbuf + r16 * 64 + halo_m64_swz8(r16, 2 * s) * 8);
+  u.w[1] = *(const halo_u4v*)(sbuf + r16 * 64 + halo_m64_swz8(r16, 2 * s + 1) * 8);
+  return u.f;
+}
+
+template <int MT, int SK_T, bool CHAIN>
+__device__ __forceinline__ void halo_gemm_bf16_nt_m64_coal_body(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N) {
+  if constexpr (CHAIN) halo_chain_wait();
+  __shared__ __attribute__((aligned(16))) unsigned short sBuf[SK_T][16 * 64];
+
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const int lr = lane >> 3, lc = lane & 7, r16 = lane & 15;
+  const int n0 = blockIdx.x * 16;
+  const int m0 = blockIdx.y * (MT * 16);
+
+  const unsigned uK = (unsigned)K;
+  const int Ks = K / SK_T, nk = Ks / 64, kbase = wave * Ks;
+  unsigned short* myS = &sBuf[wave][0];
+
+  v8f acc[MT];
+#pragma unroll
+  for (int i = 0; i < MT; ++i) acc[i] = (v8f)(0.f);
+
+  if (n0 < N) {
+    halo_u4v rw[4];
+    halo_m64_load16x64(W, uK, n0, N, (unsigned)kbase, lr, lc, rw);
+
+    for (int kt = 0; kt < nk; ++kt) {
+      const unsigned k0 = (unsigned)(kbase + kt * 64);
+      halo_m64_store16x64(myS, rw, lr, lc);
+      __builtin_amdgcn_wave_barrier();
+      v16bf bf[4];
+#pragma unroll
+      for (int s = 0; s < 4; ++s) bf[s] = halo_m64_frag_s(myS, r16, s);
+      __builtin_amdgcn_wave_barrier();
+
+      halo_u4v ra[4];
+      halo_m64_load16x64(A, uK, m0, M, k0, lr, lc, ra);
+#pragma unroll
+      for (int i = 0; i < MT; ++i) {
+        halo_m64_store16x64(myS, ra, lr, lc);
+        if (i + 1 < MT)
+          halo_m64_load16x64(A, uK, m0 + (i + 1) * 16, M, k0, lr, lc, ra);
+        else if (kt + 1 < nk)
+          halo_m64_load16x64(W, uK, n0, N, k0 + 64u, lr, lc, rw);
+        __builtin_amdgcn_wave_barrier();
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+          acc[i] = mma(halo_m64_frag_s(myS, r16, s), bf[s], acc[i]);
+        __builtin_amdgcn_wave_barrier();
+      }
+    }
+  }
+
+  // Reuse sBuf (SK_T * 2048 B >= SK_T * 256 * sizeof(float)) for ascending split-K reduction.
+  float* red = (float*)&sBuf[0][0];
+  constexpr int nthreads = SK_T * WAVE32;
+#pragma unroll
+  for (int i = 0; i < MT; ++i) {
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 8; ++e) red[wave * 256 + e * WAVE32 + lane] = acc[i][e];
+    __syncthreads();
+    for (int idx = tid; idx < 256; idx += nthreads) {
+      float v = 0.f;
+#pragma unroll
+      for (int s = 0; s < SK_T; ++s) v += red[s * 256 + idx];
+      const int l = idx & 31;
+      const int n = n0 + (l & 15);
+      const int m = m0 + i * 16 + accRow(l, idx >> 5);
+      if (n < N && m < M) C[(size_t)m * N + n] = (__hip_bfloat16)v;
+    }
+  }
+  if constexpr (CHAIN) halo_chain_done();
+}
+
+template <int MT, int SK_T>
+__global__ __launch_bounds__(SK_T * WAVE32) HALO_GEMM_M64_COAL_WAVES
+void halo_gemm_bf16_nt_m64_coal_kernel(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N) {
+  halo_gemm_bf16_nt_m64_coal_body<MT, SK_T, false>(A, W, C, M, K, N);
+}
+
+/* Chained wrapper: its symbol carries "r4dchain" so core/device/aql.cpp treats the dispatch as
+ * chained, writes a fresh chain record, and accounts for its blocks in s->chain_issued. */
+template <int MT, int SK_T>
+__global__ __launch_bounds__(SK_T * WAVE32) HALO_GEMM_M64_COAL_WAVES
+void halo_r4dchain_gemm_bf16_nt_m64_coal(
+    const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N) {
+  halo_gemm_bf16_nt_m64_coal_body<MT, SK_T, true>(A, W, C, M, K, N);
+}
+#endif // !HALO_NO_BF16_STRIDE_SPLIT
+
 // logits_gemm_bf16_wmma (libr4d's r4d_logits_wmma_kernel): the same body with an f32 store. A wave
 // owns a 16-column tile, the weight fragment is reused over the MT row tiles, SK = 1 so there is no
 // split reduction. The summation order differs from the scalar logits kernel (not byte-identical),
@@ -224,6 +360,27 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
   auto Ap = (const unsigned short*)a; auto Wp = (const unsigned short*)w;
   auto Cp = (__hip_bfloat16*)c;
   hipStream_t st = (hipStream_t)stream;
+#ifndef HALO_NO_BF16_STRIDE_SPLIT
+  if (WV == 1 && (SK == 8 || SK == 16) && K > 0 && (K % 1024 == 0) && (K % (SK * 64) == 0) &&
+      (long long)M * K < (1ll << 32) && (long long)N * K < (1ll << 32)) {
+#define LAUNCH_COAL_SK(MT, SKT)                                                                    \
+    hipLaunchKernelGGL((chain ? halo_r4dchain_gemm_bf16_nt_m64_coal<MT, SKT>                       \
+                              : halo_gemm_bf16_nt_m64_coal_kernel<MT, SKT>),                       \
+                       grid, block, 0, st, Ap, Wp, Cp, M, K, N)
+#define LAUNCH_COAL(MT)                                                                            \
+    do { if (SK == 16) LAUNCH_COAL_SK(MT, 16); else LAUNCH_COAL_SK(MT, 8); } while (0)
+    switch (MB) {
+      case 1: LAUNCH_COAL(1); break;
+      case 2: LAUNCH_COAL(2); break;
+      case 3: LAUNCH_COAL(3); break;
+      case 4: LAUNCH_COAL(4); break;
+      default: throw std::runtime_error("halo gemm_bf16_nt_m64: MB unsupported");
+    }
+#undef LAUNCH_COAL
+#undef LAUNCH_COAL_SK
+    return;
+  }
+#endif // !HALO_NO_BF16_STRIDE_SPLIT
 #define LAUNCH(MT) hipLaunchKernelGGL((chain ? halo_r4dchain_gemm_bf16_nt_m64<MT>                  \
                                              : halo_gemm_bf16_nt_m64_kernel<MT>),              \
                                       grid, block, smem, st, Ap, Wp, Cp, M, K, N, WV, SK)
