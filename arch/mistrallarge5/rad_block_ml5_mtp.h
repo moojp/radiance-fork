@@ -100,13 +100,15 @@ struct Ml5Mtp {
     mistrallarge5::ImageRows images{}; /* rad_block_vision.h (included first): the image rows (0: none) */
 
     /* Whether the MTP SDSA output all-reduce can fold into step_join's residual add + ffn_norm
-     * (with rotated int8 quantisation on an IQ8R trunk, or plain bf16 ar_rmsnorm on a bf16 trunk)
-     * at two ranks on the exact wire. */
+     * (with rotated int8 quantisation on an IQ8R trunk at TP2 or TP4, or plain bf16 ar_rmsnorm on
+     * a bf16 trunk at TP2) on the exact wire. */
     static bool can_fuse_sdsa_ar(RadBuilder* b, const Geom& g, const ActQ& act) {
-        if (g.world != 2 || !g.wire_exact || (g.n_embd & 7) != 0) return false;
-        if (act.q8_fed && act.q8_rot && act.cq() && act.cs() && (g.n_embd % act.cg()) == 0)
+        if ((g.world != 2 && g.world != 4) || !g.wire_exact || (g.n_embd & 7) != 0) return false;
+        if (act.q8_fed && act.q8_rot && act.cq() && act.cs() && (g.n_embd % act.cg()) == 0) {
+            if (g.world == 4 && (act.cg() != 256 || g.n_embd > 28672)) return false;
             return rad_op_declared(b, "ar_rmsnorm_had_quant_i8g") != 0;
-        if (!act.cq() && !act.cs())
+        }
+        if (g.world == 2 && !act.cq() && !act.cs())
             return rad_op_declared(b, "ar_rmsnorm") != 0;
         return false;
     }
@@ -334,13 +336,16 @@ struct Ml5Mtp {
             }
             if (w.act.q8_fed && w.act.q8_rot && w.act.cq() && w.act.cs()) {
                 fuse_sdsa_ar_q = true;
-                op_ar_ffn = rw(b, RAD_OP(b, "ar_rmsnorm_had_quant_i8g",
-                                         RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", E),
-                                                    RAD_F64("eps", g.eps),
-                                                    RAD_INT("group", w.act.cg()),
-                                                    RAD_INT("world_size", g.world),
-                                                    RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0)),
-                                         RAD_WEIGHTS(fn)),
+                const RadParam aps[] = {
+                    RAD_RANGE("M", 1, T), RAD_INT("n", E),
+                    RAD_F64("eps", g.eps),
+                    RAD_INT("group", w.act.cg()),
+                    RAD_INT("world_size", g.world),
+                    RAD_STR("dtype", "bf16"), RAD_F64("wadd", 0.0),
+                    RAD_INT("wire", 0),
+                };
+                const int nap = (int)(sizeof aps / sizeof aps[0]) - (g.world == 4 ? 0 : 1);
+                op_ar_ffn = rw(b, rad_decl_op(b, "ar_rmsnorm_had_quant_i8g", aps, nap, &fn, 1),
                                { w.branch, tmp, x0, r1 },
                                { w.branch, tmp, x0, r1, w.act.cq(), w.act.cs(), w.act.x });
             } else {
