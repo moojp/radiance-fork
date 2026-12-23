@@ -16,6 +16,7 @@
 #include "adapters/mica.h"
 #include "rad_laya.h"
 #include "json_partial.h"
+#include "json_schema_validation.h"
 #include "adapters/systemone.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
@@ -1354,6 +1355,18 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
         } else {
             c.text = r.echo ? r.prompts[g.prompt_index].text + g.text : g.text;
         }
+        ParsedMessage schema_msg;
+        if (r.endpoint == Endpoint::Chat) schema_msg = c.msg;
+        else schema_msg.content = g.text;
+        const UniqueItemsError schema_error = validate_unique_items_reply(
+            r.response_schema, r.tool_output_schemas, schema_msg, g.text);
+        if (c.finish != Finish::Error && c.finish != Finish::Cancelled &&
+            !schema_error.message.empty()) {
+            retire(gens);
+            release(r.n_choices());
+            record(r, gens, Finish::Error);
+            return error_response(err_bad(schema_error.param, schema_error.message), req.peer, r.shape);
+        }
         overall = outcome(overall, c.finish);
         choices.push_back(std::move(c));
     }
@@ -1737,11 +1750,28 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                  * in the stream; a silent end would pass a truncated answer as complete. */
                 ApiError e;
                 const bool leaving_cancel = g.finish == Finish::Cancelled && self->stopping_.load();
-                const bool failed = g.finish == Finish::Error || leaving_cancel;
+                bool failed = g.finish == Finish::Error || leaving_cancel;
+                ParsedMessage schema_msg;
+                if (st->r.endpoint != Endpoint::Chat || !st->r.reply_parser || !g.delta)
+                    schema_msg.content = g.text;
+                else
+                    schema_msg = g.delta->parsed();
+                const UniqueItemsError schema_error = validate_unique_items_reply(
+                    st->r.response_schema, st->r.tool_output_schemas, schema_msg, g.text);
+                bool schema_failed = false;
+                if (!failed && !schema_error.message.empty()) {
+                    failed = true;
+                    schema_failed = true;
+                    e = err_bad(schema_error.param, schema_error.message);
+                    any_failed = true;
+                    overall = Finish::Error;
+                }
                 if (failed) {
                     any_failed = true;
-                    e = g.finish == Finish::Error ? err_internal(engine_failure(*g.sink))
-                                                  : err_overloaded(kLeaving);
+                    if (g.finish == Finish::Error)
+                        e = err_internal(engine_failure(*g.sink));
+                    else if (leaving_cancel)
+                        e = err_overloaded(kLeaving);
                     overall = Finish::Error;
                 }
                 if (st->r.endpoint == Endpoint::Chat) {
@@ -1754,7 +1784,8 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                         overall = outcome(overall, g.delta->adjusted_finish(g.finish));
                     }
                 } else if (st->r.shape == ApiShape::LlamaNative) {
-                    out += sse_event(json_dump(self->native_result(st->r, g, "")));
+                    if (!schema_failed)
+                        out += sse_event(json_dump(self->native_result(st->r, g, "")));
                     if (failed) out += sse_error(e);
                     overall = outcome(overall, failed ? Finish::Error : g.finish);
                 } else {

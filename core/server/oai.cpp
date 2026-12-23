@@ -2,6 +2,7 @@
 #include "documents.h"
 #include "http.h"
 #include "json_partial.h"
+#include "json_schema_validation.h"
 #include "rad_internal.h"
 #include "mm/processor.h"
 #include "server/adapters/nemotron35.h"
@@ -1381,14 +1382,21 @@ static int parse_output_format(const json& b, const OaiDeps& d, OaiRequest* r, A
 
     /* A schema goes back as JSON for the template path, or is compiled into the grammar. */
     auto use_schema = [&](const json& schema, const char* param) -> int {
-        if (schema_json) { *schema_json = schema.dump(); return RAD_OK; }
+        std::string schema_why;
+        if (!schema_supports_unique_items(schema, &schema_why)) {
+            *err = err_unsupported(param, "the schema cannot be validated safely: " + schema_why);
+            return RAD_E_UNSUPPORTED;
+        }
+        r->response_schema = schema;
+        const json grammar_schema = schema_for_grammar(schema);
+        if (schema_json) { *schema_json = grammar_schema.dump(); return RAD_OK; }
         if (!d.grammar) {
             *err = err_not_implemented(std::string(param) + " requires the JSON-schema to GBNF "
                                        "compiler, which this build was wired without");
             return RAD_E_UNSUPPORTED;
         }
         std::string out, why;
-        const int st = d.grammar->from_json_schema(schema, out, why);
+        const int st = d.grammar->from_json_schema(grammar_schema, out, why);
         if (st < 0) {
             *err = err_bad(param, "the schema could not be compiled to a grammar: " + why);
             return st;
@@ -2663,7 +2671,24 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
 
     ChatRender render;
     std::string why;
-    const int rs = d.chat->apply(messages, tools, opt, &render, &why);
+    json grammar_tools = tools;
+    for (json& tool : grammar_tools) {
+        auto function = tool.find("function");
+        if (function == tool.end() || !function->is_object()) continue;
+        json& fn = tool.at("function");
+        auto name = fn.find("name");
+        if (name == fn.end() || !name->is_string()) continue;
+        auto parameters = fn.find("parameters");
+        if (parameters == fn.end()) continue;
+        std::string schema_why;
+        if (!schema_supports_unique_items(parameters.value(), &schema_why)) {
+            *err = err_unsupported("tools", "a tool schema cannot be validated safely: " + schema_why);
+            return RAD_E_UNSUPPORTED;
+        }
+        out->tool_output_schemas[fn.at("name").get<std::string>()] = parameters.value();
+        fn["parameters"] = schema_for_grammar(parameters.value());
+    }
+    const int rs = d.chat->apply(messages, grammar_tools, opt, &render, &why);
     if (rs < 0) {
         *err = template_refusal(opt, lim, rs, why);
         return rs;

@@ -8453,4 +8453,116 @@ TEST(assistant_message_accepts_null_or_omitted_content) {
     }
 }
 
+TEST(unique_items_schemas_are_retained_for_chat_and_tool_requests) {
+    Fixture f;
+    const std::string body = R"({
+        "messages":[{"role":"user","content":"hi"}],
+        "response_format":{"type":"json_schema","json_schema":{"name":"x","schema":
+            {"type":"array","uniqueItems":true}}},
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":
+            {"type":"object","properties":{"tags":{"type":"array","uniqueItems":true}}}}}]
+    })";
+    OaiRequest r = parse_chat_ok(f, body);
+    CHECK(r.response_schema.contains("uniqueItems"));
+    REQUIRE(r.tool_output_schemas.contains("lookup"));
+    CHECK(r.tool_output_schemas["lookup"].at("properties").at("tags").contains("uniqueItems"));
+}
+
+TEST(unique_items_rejects_duplicate_json_in_blocking_chat_and_completion) {
+    Fixture f;
+    const std::string schema = R"({"type":"json_schema","json_schema":{"name":"x","schema":
+        {"type":"array","uniqueItems":true}}})";
+    f.sched.reply = "[1,1]";
+    HttpResponse bad = chat_post(f,
+        std::string(R"({"messages":[{"role":"user","content":"hi"}],"response_format":)") +
+        schema + "}");
+    CHECK_EQ(bad.status, 400);
+    CHECK(bad.body.find("uniqueItems") != std::string::npos);
+    f.sched.reply = "[1,2]";
+    HttpResponse good = chat_post(f,
+        std::string(R"({"messages":[{"role":"user","content":"hi"}],"response_format":)") +
+        schema + "}");
+    CHECK_EQ(good.status, 200);
+
+    f.sched.reply = "[1,1]";
+    HttpResponse completion = f.post("/v1/completions",
+        std::string(R"({"prompt":"hi","response_format":)") + schema + "}");
+    CHECK_EQ(completion.status, 400);
+    CHECK(completion.body.find("uniqueItems") != std::string::npos);
+}
+
+TEST(unique_items_rejects_duplicate_tool_arguments_in_blocking_and_streaming_chat) {
+    Fixture f;
+    const std::string body = R"({
+        "messages":[{"role":"user","content":"hi"}],
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":
+            {"type":"object","properties":{"tags":{"type":"array","uniqueItems":true}}}}}]
+    })";
+    f.sched.reply = "TOOL:lookup:{\"tags\":[1,1]}";
+    HttpResponse bad = chat_post(f, body);
+    CHECK_EQ(bad.status, 400);
+    CHECK(bad.body.find("uniqueItems") != std::string::npos);
+    f.sched.reply = "TOOL:lookup:{\"tags\":[1,2]}";
+    HttpResponse good = chat_post(f, body);
+    CHECK_EQ(good.status, 200);
+
+    f.sched.reply = "TOOL:lookup:{\"tags\":[1,1]}";
+    HttpResponse streamed = chat_post(f, body.substr(0, body.size() - 1) + std::string(",\"stream\":true}"));
+    CHECK_EQ(streamed.status, 200);
+    int bad_sse = 0;
+    const std::vector<std::string> events = sse_payloads(drain(streamed), &bad_sse);
+    CHECK_EQ(bad_sse, 0);
+    bool saw_violation = false;
+    for (const std::string& event : events)
+        if (event.find("uniqueItems") != std::string::npos) saw_violation = true;
+    CHECK(saw_violation);
+}
+
+TEST(unique_items_streaming_response_and_completion_are_checked) {
+    Fixture f;
+    const std::string schema = R"({"type":"json_schema","json_schema":{"name":"x","schema":
+        {"type":"array","uniqueItems":true}}})";
+    const std::string chat = std::string(
+        R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"response_format":)") +
+        schema + "}";
+    f.sched.reply = "[1,1]";
+    HttpResponse bad = chat_post(f, chat);
+    CHECK_EQ(bad.status, 200);
+    int bad_sse = 0;
+    const std::vector<std::string> events = sse_payloads(drain(bad), &bad_sse);
+    CHECK_EQ(bad_sse, 0);
+    bool saw_violation = false;
+    for (const std::string& event : events)
+        if (event.find("uniqueItems") != std::string::npos) saw_violation = true;
+    CHECK(saw_violation);
+    f.sched.reply = "[1,2]";
+    HttpResponse good = chat_post(f, chat);
+    CHECK_EQ(good.status, 200);
+    drain(good);
+
+    const std::string completion = std::string(
+        R"({"prompt":"hi","stream":true,"response_format":)") + schema + "}";
+    f.sched.reply = "[1,1]";
+    HttpResponse streamed = f.post("/v1/completions", completion);
+    CHECK_EQ(streamed.status, 200);
+    bad_sse = 0;
+    const std::vector<std::string> completion_events = sse_payloads(drain(streamed), &bad_sse);
+    CHECK_EQ(bad_sse, 0);
+    saw_violation = false;
+    for (const std::string& event : completion_events)
+        if (event.find("uniqueItems") != std::string::npos) saw_violation = true;
+    CHECK(saw_violation);
+}
+
+TEST(unique_items_unsupported_schema_is_refused_at_admission) {
+    Fixture f;
+    HttpResponse r = chat_post(f, R"({
+        "messages":[{"role":"user","content":"hi"}],
+        "response_format":{"type":"json_schema","json_schema":{"name":"x","schema":
+            {"not":{"type":"array","uniqueItems":true}}}}
+    })");
+    CHECK_EQ(r.status, 400);
+    CHECK(r.body.find("response_format") != std::string::npos);
+}
+
 RAD_TEST_MAIN()

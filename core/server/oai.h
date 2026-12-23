@@ -100,6 +100,9 @@ struct OaiRequest {
 
     int             n = 1;
     SamplingParams  sp;
+    /* Original schemas for final-output checks. The grammar receives a copy without uniqueItems. */
+    Json            response_schema;
+    std::map<std::string, Json> tool_output_schemas;
     /* `control_vector`, tri-state: -1 not sent (the deployment's runtime default applies), 0 the
      * stock model, 1 the loaded control vector. A deployment with no vector refuses 1. */
     int             control_vector = -1;
