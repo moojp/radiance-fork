@@ -2515,7 +2515,14 @@ int Engine::plan() {
             /* The staging region is sized only where the arena lends its top: without smaller
              * levels nothing returns it to the slab at decode, and a deterministic plan moves
              * nothing. */
-            if (!r->arena_levels.empty() && !cfg_.deterministic) f.expert_layer_max = wf.expert_layer_max;
+            /* RADIANCE_NO_PREFILL_STAGING=1 sizes no region at all, so the budget keeps those bytes
+             * for experts (a host-side opt-out for rigs whose supply trips under the async copies). */
+            static const bool no_stage = [] {
+                const char* e = getenv("RADIANCE_NO_PREFILL_STAGING");
+                return e && *e && *e != '0';
+            }();
+            if (!r->arena_levels.empty() && !cfg_.deterministic && !no_stage)
+                f.expert_layer_max = wf.expert_layer_max;
             /* A throwaway manager: plan_groups is configure()'s pure-arithmetic half and touches no
              * memory, and the real pool does not exist yet. */
             KVManager probe;
