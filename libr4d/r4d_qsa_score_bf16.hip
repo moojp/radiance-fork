@@ -64,7 +64,8 @@ __global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int n, int heads, int nb, int nseq, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    int n, int heads, int nb, int nseq, int pages, int nbg,
+    int q_ld, int bk_ld, int bt_ld, int out_ld) {
 
     __shared__ int sh_seq;
     const int lane = threadIdx.x & (kWave - 1), wave = threadIdx.x >> 5;
@@ -73,7 +74,11 @@ __global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void
      * need not be a multiple of anything). */
     const int kvec = ((VPL & 3) == 0 && (bk_ld & 3) == 0) ? 4
                    : ((VPL & 1) == 0 && (bk_ld & 1) == 0) ? 2 : 1;
-    const int m0 = (int)blockIdx.y * kQT;
+    /* 1D grid (nbg * nmg): avoid blockIdx.y / TTMP7 on gfx12. */
+    const uint32_t bid = blockIdx.x;
+    const int by = (int)(bid / (uint32_t)nbg);
+    const int bx = (int)(bid - (uint32_t)by * (uint32_t)nbg);
+    const int m0 = by * kQT;
 
     /* The tile walks its queries one sequence at a time (block table row, complete-block count
      * and block bound are per sequence). Usually one iteration. Start at cu[0] when a tile
@@ -101,7 +106,7 @@ __global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void
          *
          * The skip path still needs the barrier: the next part starts with thread 0 resetting
          * sh_seq, and a wave that has not read this part's value would leave early. */
-        const int b0 = (int)blockIdx.x * (kWaves * kBPW);
+        const int b0 = bx * (kWaves * kBPW);
         if (nbs <= 0 || b0 >= nbs) {
             m = mend;
             if (m < m0 + kQT) lds_barrier();
@@ -133,7 +138,8 @@ __global__ __launch_bounds__(kThreads) R4D_WAVES(HEADS * VPL >= 32 ? 6 : 8) void
 #pragma unroll
         for (int i = 0; i < kBPW; ++i) {
             const int b = b0 + wave + i * kWaves;
-            pg[i] = b < b1 ? bt[(size_t)seq * bt_ld + b] : -1;
+            const int p = b < b1 ? bt[(size_t)seq * bt_ld + b] : -1;
+            pg[i] = (p >= 0 && p < pages) ? p : -1;
         }
 #pragma unroll
         for (int i = 0; i < kBPW; ++i) {
@@ -249,15 +255,19 @@ constexpr long long kMxMinTiles    = 4;
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ bk,                \
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,                             \
     const int32_t* __restrict__ nc, float* __restrict__ out,                                    \
-    const int32_t* __restrict__ pos, int ratio, int M, int nb, int nseq,                        \
-    int tpw, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec
+    const int32_t* __restrict__ pos, int ratio, int M, int nb, int nseq, int pages,             \
+    int tpw, int gx, int q_ld, int bk_ld, int bt_ld, int out_ld, int vec
 template <int HEADS>
 __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
 
     const int lane = threadIdx.x & (kWave - 1), wave = threadIdx.x >> 5;
     const int half = lane >> 4, col = lane & 15;
-    const int m0 = (int)blockIdx.y * kMxQ;
-    const int wb0 = ((int)blockIdx.x * kMxWaves + wave) * tpw * 16;
+    /* 1D grid (gx * qt) so blockIdx.y is never read on gfx12. */
+    const uint32_t bid = blockIdx.x;
+    const int by = (int)(bid / (uint32_t)gx);
+    const int bx = (int)(bid - (uint32_t)by * (uint32_t)gx);
+    const int m0 = by * kMxQ;
+    const int wb0 = (bx * kMxWaves + wave) * tpw * 16;
     if (m0 >= M || wb0 >= nb) return;       /* wave-uniform, and nothing below synchronises */
     /* Causal early exit before loading the 16 query rows: qsa_select only reads blocks
      * b < (pos[row] + 1) / ratio, so a wave whose first block lies past every query in this
@@ -315,18 +325,20 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
 
         /* Read the next tile's page id while this tile's key loads, hiding one dependent latency
          * per tile. */
-        int pg_next = wb0 + col < bend ? tab[wb0 + col] : -1;
+        const int p0 = wb0 + col < bend ? tab[wb0 + col] : -1;
+        int pg_next = (p0 >= 0 && p0 < pages) ? p0 : -1;
         for (int b0 = wb0; b0 < bend; b0 += 16) {
-            /* A operand: block b0 + col's key. A block past the end or without a page reads page
-             * 0's key (always present) and is masked or skipped at the store. */
+            /* A operand: block b0 + col's key. A block past the end or without a valid page reads
+             * page 0's key (always present) and is masked or skipped at the store. */
             const int b  = b0 + col;
             const int pg = pg_next;
             const unsigned short* kp = bk + (size_t)(pg >= 0 ? pg : 0) * bk_ld + 4 * half;
             v8bf kf[kMxKS];
 #pragma unroll
             for (int ks = 0; ks < kMxKS; ++ks) kf[ks] = fragP(kp + ks * 16);
-            pg_next = b + 16 < bend ? tab[b + 16] : -1;
-            /* Which of the tile's sixteen blocks have no page: lanes 0-15 each read one. */
+            const int pn = b + 16 < bend ? tab[b + 16] : -1;
+            pg_next = (pn >= 0 && pn < pages) ? pn : -1;
+            /* Which of the tile's sixteen blocks have no valid page: lanes 0-15 each read one. */
             const unsigned absent = (unsigned)__ballot(pg < 0) & 0xFFFFu;
 
             v8f acc[HEADS];
@@ -369,8 +381,8 @@ template <int HEADS, class CH>
 __global__ __launch_bounds__(kMxWaves * kWave)
 void qsa_score_mx_kernel(QSA_SCORE_MX_PARAMS) {
     if (CH::on) r4d_chain_wait();
-    qsa_score_mx_body<HEADS>(q, bk, bt, cu, nc, out, pos, ratio, M, nb, nseq, tpw, q_ld, bk_ld,
-                             bt_ld, out_ld, vec);
+    qsa_score_mx_body<HEADS>(q, bk, bt, cu, nc, out, pos, ratio, M, nb, nseq, pages, tpw, gx,
+                             q_ld, bk_ld, bt_ld, out_ld, vec);
     if (CH::on) r4d_chain_done();
 }
 #undef QSA_SCORE_MX_PARAMS
@@ -391,11 +403,12 @@ extern "C" void r4d_qsa_score_pin_form(int form) { g_qsa_form = form; }
 //   out  [M][nb]         f32, `out_ld` elements a row (0 = nb)
 static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, long out,
                                   long pos, int ratio, int M, int n, int heads, int nb, int nseq,
-                                  int q_ld, int bk_ld, int bt_ld, int out_ld, RadStream stream,
-                                  bool chain) {
+                                  int pages, int q_ld, int bk_ld, int bt_ld, int out_ld,
+                                  RadStream stream, bool chain) {
     int emit_rc = RAD_OK;
     if (!q || !bk || !bt || !cu || !nc || !out) return R4D_NO(RAD_E_INVAL);
-    if (M <= 0 || n <= 0 || heads <= 0 || nb <= 0 || nseq <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (M <= 0 || n <= 0 || heads <= 0 || nb <= 0 || nseq <= 0 || pages <= 0)
+        return R4D_NO(RAD_E_SHAPE);
     /* A lane owns n/32 dims, at most 8. */
     if (n % kWave || n / kWave > kMaxVPL || heads > kMaxH) return R4D_NO(RAD_E_SHAPE);
     if (!q_ld) q_ld = heads * n;
@@ -414,14 +427,16 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
         long long tpw = (tiles * qt + kMxWavesTarget - 1) / kMxWavesTarget;
         if (tpw < kMxMinTiles) tpw = kMxMinTiles;
         const unsigned gx = (unsigned)((tiles + tpw * kMxWaves - 1) / (tpw * kMxWaves));
+        const uint64_t gtot = (uint64_t)gx * (uint64_t)qt;
+        if (gtot == 0 || gtot > 0xFFFFFFFFull) return R4D_NO(RAD_E_SHAPE);
         const int vec = (out_ld % 4 == 0) && ((out & 15) == 0);
 #define RAD_QSA_MX_E(H, CH_)                                                                      \
-        emit_rc = R4D_EMIT(stream, (qsa_score_mx_kernel<H, CH_>), dim3(gx, (unsigned)qt),         \
+        emit_rc = R4D_EMIT(stream, (qsa_score_mx_kernel<H, CH_>), dim3((unsigned)gtot),           \
                            dim3(kMxWaves * kWave), 0, (const unsigned short*)q,                   \
                            (const unsigned short*)bk,                                             \
                            (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,            \
-                           (float*)out, (const int32_t*)pos, ratio, M, nb, nseq, (int)tpw, q_ld,  \
-                           bk_ld, bt_ld, out_ld, vec)
+                           (float*)out, (const int32_t*)pos, ratio, M, nb, nseq, pages,           \
+                           (int)tpw, (int)gx, q_ld, bk_ld, bt_ld, out_ld, vec)
 #define RAD_QSA_MX(H)                                                                             \
         do { if (chain) RAD_QSA_MX_E(H, r4dchain); else RAD_QSA_MX_E(H, R4dUnchained); } while (0)
         switch (heads) {
@@ -437,14 +452,17 @@ static int r4d_qsa_score_bf16_emit(long q, long bk, long bt, long cu, long nc, l
     }
     const unsigned nbg = (unsigned)((nb + kWaves * kBPW - 1) / (kWaves * kBPW));
     const unsigned nmg = (unsigned)((M + kQT - 1) / kQT);
+    const uint64_t gtot = (uint64_t)nbg * (uint64_t)nmg;
+    if (gtot == 0 || gtot > 0xFFFFFFFFull) return R4D_NO(RAD_E_SHAPE);
     /* Dims per lane (n / 32) are a template parameter: as a runtime value the dot is a rolled loop
      * and the block key a runtime-indexed array in scratch. The instantiations cover every n and
      * head count the checks admit (n % 32 == 0, n <= 256, heads <= 8). */
 #define RAD_QSA_GO(V, H)                                                                       \
-    emit_rc = R4D_EMIT(stream, (qsa_score_kernel<V, H>), dim3(nbg, nmg), dim3(kThreads), 0,      \
-                       (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, (const int32_t*)bt, \
-                       (const int32_t*)cu, (const int32_t*)nc,                                  \
-                       (float*)out, n, heads, nb, nseq, q_ld, bk_ld, bt_ld, out_ld)
+    emit_rc = R4D_EMIT(stream, (qsa_score_kernel<V, H>), dim3((unsigned)gtot),                 \
+                       dim3(kThreads), 0, (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, \
+                       (const int32_t*)bt, (const int32_t*)cu, (const int32_t*)nc,             \
+                       (float*)out, n, heads, nb, nseq, pages, (int)nbg, q_ld, bk_ld, bt_ld,   \
+                       out_ld)
 #define RAD_QSA_HEADS(V)                                        \
     switch (heads) {                                            \
         case 1: RAD_QSA_GO(V, 1); break;                        \
@@ -508,7 +526,8 @@ extern "C" int r4d_rad_qsa_score(const RadArgs* a, RadStream stream) {
     if (cu->rank != 1 || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);
     const long long nseq = cu->shape[0] - 1;
     if (bt->shape[0] < nseq || r4d_numel(nc) < nseq) return R4D_NO(RAD_E_SHAPE);
-    if (bk->shape[0] < 1 || r4d_numel(bk) / bk->shape[0] != n) return R4D_NO(RAD_E_SHAPE);
+    if (bk->shape[0] < 1 || bk->shape[0] > 0x7FFFFFFFLL || r4d_numel(bk) / bk->shape[0] != n)
+        return R4D_NO(RAD_E_SHAPE);
     if (r4d_numel(q) < M * heads * n) return R4D_NO(RAD_E_SHAPE);
     const long long qp = r4d_row_pitch(q), kp = r4d_row_pitch(bk);
     const long long tp = r4d_row_pitch(bt), op = r4d_row_pitch(o);
@@ -517,7 +536,7 @@ extern "C" int r4d_rad_qsa_score(const RadArgs* a, RadStream stream) {
                                    r4d_addr(nc), r4d_addr(o),
                                    (pos && ratio > 0) ? r4d_addr(pos) : 0L, (int)ratio,
                                    (int)M, (int)n, (int)heads, (int)nb, (int)nseq,
-                                   (int)qp, (int)kp, (int)tp, (int)op, stream,
+                                   (int)bk->shape[0], (int)qp, (int)kp, (int)tp, (int)op, stream,
                                    r4d_geti_or(a, "chain", 0) != 0);
 }
 

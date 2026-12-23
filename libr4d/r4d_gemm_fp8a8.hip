@@ -260,16 +260,23 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     // The grid runs in groups of kGroupM activation bands. Blocks dispatch in flattened-id order;
     // with the plain x-fastest grid the activation is read once per 128 weight rows, which halves
     // the rate once it exceeds the 64 MB MALL. Within a group the bands stay cached across the N
-    // sweep and the weight is read once per group. With kGroupM bands or fewer the plain order is
-    // used and the division skipped.
-    uint32_t bm = blockIdx.x, bn = blockIdx.y;
-    if (gridDim.x > kGroupM) {
-        const uint32_t per = kGroupM * gridDim.y;
-        const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    // sweep and the weight is read once per group.
+    // 1D grid to avoid blockIdx.y (TTMP7) on gfx12.
+    const uint32_t m_blks = (M + kPBM - 1u) / kPBM;
+    const uint32_t n_blks = N / kPBN;
+    const uint32_t total_blks = m_blks * n_blks;
+    const uint32_t lin = blockIdx.x;
+    if (lin >= total_blks) return;
+    uint32_t bm, bn;
+    if (m_blks > kGroupM) {
+        const uint32_t per = kGroupM * n_blks;
         const uint32_t first = (lin / per) * kGroupM, r = lin % per;
-        const uint32_t gm = min(gridDim.x - first, kGroupM);
+        const uint32_t gm = min(m_blks - first, kGroupM);
         bm = first + r % gm;
         bn = r / gm;
+    } else {
+        bm = lin % m_blks;
+        bn = lin / m_blks;
     }
     const uint32_t m0 = bm * kPBM, n0 = bn * kPBN;
     const uint32_t ksuper = K / kSuperK, nkb = K / SB;
@@ -1521,7 +1528,9 @@ static int gemm_8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, 
     if (!sa_ld) sa_ld = nkb;
     if (!sw_ld) sw_ld = nkb;
 
-    const dim3 grid(((uint32_t)M + kPBM - 1) / kPBM, (uint32_t)N / kPBN, 1);
+    const uint32_t m_blks = ((uint32_t)M + kPBM - 1u) / kPBM;
+    const uint32_t n_blks = (uint32_t)N / kPBN;
+    const dim3 grid(m_blks * n_blks, 1u, 1u);
     const int rc = R4D_EMIT((RadStream)(uintptr_t)stream, (gemm_8a8_prefill_kernel<I8, RB, SB>), grid,
                             dim3(kPWaves * kWave), 0, (const uint8_t*)a, (const float*)ascale,
                             (const uint8_t*)wq, (const uint16_t*)ws, (uint16_t*)c, (uint32_t)M,

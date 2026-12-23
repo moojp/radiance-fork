@@ -1126,8 +1126,10 @@ int tiled_launch(const Operands& g, void* scratch, long long scratch_bytes, RadS
     pre.fragp = (uint8_t*)scratch;
     pre.sc = own_scales_serve(f) ? nullptr : (uint16_t*)(pre.fragp + align256(g.N * g.K));
     pre.ctl = ctl;
-    const dim3 grid((uint32_t)((g.M + kPBM - 1) / kPBM), (uint32_t)(g.N / kPBN), 1);
-    pre.nbm = grid.x;
+    const uint32_t m_blks = (uint32_t)((g.M + kPBM - 1) / kPBM);
+    const uint32_t n_blks = (uint32_t)(g.N / kPBN);
+    const dim3 grid(m_blks * n_blks, 1u, 1u);
+    pre.nbm = m_blks;
     const uint16_t* const ws = pre.sc ? pre.sc : (const uint16_t*)g.bs->data;
     int rc;
 #define R4D_IQR_PF(rb_)                                                                          \

@@ -135,13 +135,13 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
     // The grid runs in groups of kGrpM activation bands. Blocks dispatch in flattened-id order;
     // with the plain x-fastest grid the activation is read once per 128 weight rows, which halves
     // the rate once it exceeds the 64 MB MALL. Within a group the bands stay cached across the N
-    // sweep and the weight is read once per group. Callers may launch a 1D cliff-padded grid
-    // (r4d_cliff_rows); blocks past the real m_blks * n_blks tiles exit before touching memory or
-    // `pre`.
+    // sweep and the weight is read once per group. Callers launch a 1D grid (optionally
+    // cliff-padded via r4d_cliff_rows) to avoid blockIdx.y / TTMP7 on gfx12; blocks past
+    // m_blks * n_blks exit before touching memory or `pre`.
     const uint32_t m_blks = (M + kBM - 1u) / kBM;
     const uint32_t n_blks = N / kPBN;
     const uint32_t total_blks = m_blks * n_blks;
-    const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t lin = blockIdx.x;
     if (lin >= total_blks) return;
 
     const uint32_t tid = threadIdx.x, lane = tid % kWave;
@@ -156,12 +156,9 @@ __device__ __forceinline__ void gemm_8a8_prefill_body(
         const uint32_t gm = min(m_blks - first, kGrpM);
         bm = first + r % gm;
         bn = r / gm;
-    } else if (gridDim.y == 1u && n_blks > 1u) {
+    } else {
         bm = lin % m_blks;
         bn = lin / m_blks;
-    } else {
-        bm = blockIdx.x;
-        bn = blockIdx.y;
     }
     const uint32_t m0 = bm * kBM, n0 = bn * kPBN;
     const uint32_t ksuper = K / kSuperK, nkb = K / SB;

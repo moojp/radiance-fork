@@ -35,7 +35,7 @@ __device__ __forceinline__ void qsa_score_h16_body(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    int heads, int nb, int nseq, int pages, int nbg, int q_ld, int bk_ld, int bt_ld, int out_ld) {
 
     constexpr int N = VPL * kWave;
     __shared__ int      sh_seq;
@@ -47,7 +47,11 @@ __device__ __forceinline__ void qsa_score_h16_body(
     const uintptr_t bk_addr = (uintptr_t)bk;
     const int kvec = ((VPL & 3) == 0 && (bk_ld & 3) == 0 && (bk_addr & 7u) == 0) ? 4
                    : ((VPL & 1) == 0 && (bk_ld & 1) == 0 && (bk_addr & 3u) == 0) ? 2 : 1;
-    const int m0 = (int)blockIdx.y * kQT;
+    /* 1D grid (nbg * nmg) to avoid blockIdx.y / TTMP7 on gfx12. */
+    const uint32_t bid = blockIdx.x;
+    const int by = (int)(bid / (uint32_t)nbg);
+    const int bx = (int)(bid - (uint32_t)by * (uint32_t)nbg);
+    const int m0 = by * kQT;
 
     if (nseq <= 0) return;
     const int cu0 = cu[0];
@@ -63,7 +67,7 @@ __device__ __forceinline__ void qsa_score_h16_body(
         const int nq   = mend - m;
 
         const int nbs = nc[seq] < nb ? nc[seq] : nb;
-        const int b0  = (int)blockIdx.x * (kWaves * kBPW);
+        const int b0  = bx * (kWaves * kBPW);
         if (nbs <= 0 || b0 >= nbs) {
             m = mend;
             if (m < m0 + kQT) __syncthreads();
@@ -181,9 +185,10 @@ __global__ __launch_bounds__(kThreads) void qsa_score_h16_kernel(
     const __hip_bfloat16* __restrict__ q, const __hip_bfloat16* __restrict__ bk,
     const int32_t* __restrict__ bt, const int32_t* __restrict__ cu,
     const int32_t* __restrict__ nc, float* __restrict__ out,
-    int heads, int nb, int nseq, int pages, int q_ld, int bk_ld, int bt_ld, int out_ld) {
+    int heads, int nb, int nseq, int pages, int nbg, int q_ld, int bk_ld, int bt_ld, int out_ld) {
     if (CH::on) r4d_chain_wait();
-    qsa_score_h16_body<VPL>(q, bk, bt, cu, nc, out, heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld);
+    qsa_score_h16_body<VPL>(q, bk, bt, cu, nc, out, heads, nb, nseq, pages, nbg,
+                            q_ld, bk_ld, bt_ld, out_ld);
     if (CH::on) r4d_chain_done();
 }
 
@@ -202,12 +207,15 @@ int r4d_qsa_score_h16_bf16_emit(long q, long bk, long bt, long cu, long nc, long
 
     const unsigned nbg = (unsigned)((nb + kWaves * kBPW - 1) / (kWaves * kBPW));
     const unsigned nmg = (unsigned)((M + kQT - 1) / kQT);
+    const uint64_t gtot = (uint64_t)nbg * (uint64_t)nmg;
+    if (gtot == 0 || gtot > 0xFFFFFFFFull) return R4D_NO(RAD_E_SHAPE);
 
 #define RAD_QSA_H16_E(V, CH_)                                                                     \
-    emit_rc = R4D_EMIT(stream, (qsa_score_h16_kernel<V, CH_>), dim3(nbg, nmg), dim3(kThreads), 0, \
+    emit_rc = R4D_EMIT(stream, (qsa_score_h16_kernel<V, CH_>), dim3((unsigned)gtot),              \
+                       dim3(kThreads), 0,                                                         \
                        (const __hip_bfloat16*)q, (const __hip_bfloat16*)bk, (const int32_t*)bt,   \
                        (const int32_t*)cu, (const int32_t*)nc, (float*)out,                       \
-                       heads, nb, nseq, pages, q_ld, bk_ld, bt_ld, out_ld)
+                       heads, nb, nseq, pages, (int)nbg, q_ld, bk_ld, bt_ld, out_ld)
 #define RAD_QSA_H16(V)                                                                            \
     do { if (chain) RAD_QSA_H16_E(V, r4dchain); else RAD_QSA_H16_E(V, R4dUnchained); } while (0)
 
