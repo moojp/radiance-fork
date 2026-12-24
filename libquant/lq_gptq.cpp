@@ -336,7 +336,9 @@ Cache& cache() {
 std::vector<int32_t> gptq_act_order(const char* dir, const char* name, int64_t K, int64_t domain) {
     std::vector<int32_t> perm((size_t)K);
     for (int64_t i = 0; i < K; ++i) perm[(size_t)i] = (int32_t)i;
-    if (!dir || !*dir || !name || !*name || K <= 0) return perm;
+    if (!name || !*name || K <= 0) return perm;
+    if (!dir) dir = "";
+    if (!*dir && !calib_has_rows(name)) return perm;
     std::vector<double> acc;
     if (!calib_sum(dir, calib_resolve(dir, name, K), K, domain, &acc)) return perm;
     /* Largest input energy first, ties in column order. The recursion absorbs error best early,
@@ -365,7 +367,9 @@ Gram gptq_factor_ordered(const char* dir, const char* name, int64_t K, int64_t d
 namespace {
 Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, double damp,
                  const int32_t* perm, std::vector<int32_t>* order) {
-    if (!dir || !*dir || !name || !*name || K <= 0) return nullptr;
+    if (!name || !*name || K <= 0) return nullptr;
+    if (!dir) dir = "";
+    if (!*dir && !calib_has_rows(name)) return nullptr;
     const std::string stem = calib_resolve(dir, name, K);
     const bool layer = stem == calib_stem(name);
     char dk[32];

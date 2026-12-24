@@ -125,6 +125,14 @@ typedef int (*RadQuantDevicesFn)(const int* ids, int n);
  * and writes how many into *n_out. Symbol name: `rad_quant_calib_misses`. */
 typedef int (*RadQuantCalibMissesFn)(const char** out, int n, int* n_out);
 
+/* Optional: `n` rows [n, K] of the input `name` multiplies, in the model's own domain, for the
+ * calibrated fits of that one weight: they are read instead of the files `calib=` names. The Gram a
+ * plugin forms of them is its own to regularise, since n may be far below K. The rows are read
+ * before the call returns. n 0 forgets the weight's; a caller does so once the weight is quantised.
+ * Safe from several threads for different names. RAD_OK, or why not. Symbol name:
+ * `rad_quant_calib_rows`. */
+typedef int (*RadQuantCalibRowsFn)(const char* name, int64_t K, int64_t n, const float* rows);
+
 #ifdef __cplusplus
 }  /* extern "C" */
 #endif

@@ -11,6 +11,12 @@
 #include <mutex>
 #include <set>
 
+#ifdef RAD_LQ_LAPACK
+extern "C" void ssyrk_(const char* uplo, const char* trans, const int* n, const int* k,
+                       const float* alpha, const float* a, const int* lda, const float* beta, float* c,
+                       const int* ldc);
+#endif
+
 namespace lq {
 
 namespace {
@@ -178,6 +184,55 @@ void note_miss(const char* name) {
     std::lock_guard<std::mutex> lk(m.mu);
     if (!m.seen.insert(name).second) return;
     m.names.emplace_back(name);
+}
+
+/* The Grams calib_put_rows made, by the weight's own stem. */
+struct RowGrams {
+    std::mutex mu;
+    std::map<std::string, Gram> g;
+};
+
+RowGrams& row_grams() {
+    static RowGrams r;
+    return r;
+}
+
+Gram row_gram(const std::string& stem) {
+    RowGrams& r = row_grams();
+    std::lock_guard<std::mutex> lk(r.mu);
+    const auto it = r.g.find(stem);
+    return it == r.g.end() ? nullptr : it->second;
+}
+
+/* S = X^T X / n, both triangles. */
+void mean_gram(const float* x, int64_t n, int64_t K, float* s) {
+    std::memset(s, 0, (size_t)(K * K) * sizeof(float));
+    const float inv = 1.0f / (float)n;
+#ifdef RAD_LQ_LAPACK
+    /* Column-major X^T: its column i is row i of x, so "N" forms X^T X; the upper triangle of the
+     * row-major result is LAPACK's lower. */
+    const int k = (int)K, m = (int)n;
+    const float zero = 0.0f;
+    ssyrk_("L", "N", &k, &m, &inv, x, &k, &zero, s, &k);
+#else
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16)
+#endif
+    for (int64_t i = 0; i < K; ++i)
+        for (int64_t r = 0; r < n; ++r) {
+            const float a = x[r * K + i] * inv;
+            const float* xr = x + r * K;
+            float* si = s + i * K;
+#pragma omp simd
+            for (int64_t j = i; j < K; ++j) si[j] += a * xr[j];
+        }
+#endif
+    constexpr int64_t B = 64;
+    for (int64_t i0 = 0; i0 < K; i0 += B)
+        for (int64_t j0 = i0; j0 < K; j0 += B)
+            for (int64_t i = i0; i < std::min(K, i0 + B); ++i)
+                for (int64_t j = std::max(j0, i + 1); j < std::min(K, j0 + B); ++j)
+                    s[j * K + i] = s[i * K + j];
 }
 
 /* A panel is CB columns of H over all K rows, packed into a K x CB buffer so each k step reads one
@@ -348,8 +403,85 @@ int calib_sum_parts(const char* dir, const std::string& stem, int64_t K, int64_t
     return (int)parts.size();
 }
 
+double gram_shrinkage(const float* x, int64_t n, int64_t K, const float* s) {
+    if (n < 2) return 1.0;
+    /* Sum over all (i, j) of sum_r (x_ri x_rj)^2 is sum_r |x_r|^4, and the diagonal's part
+     * sum_r sum_i x_ri^4, so the off-diagonal variances need no K x K pass over the rows. */
+    double quad = 0, quad_d = 0;
+    for (int64_t r = 0; r < n; ++r) {
+        double q = 0, d = 0;
+        const float* xr = x + r * K;
+#pragma omp simd reduction(+ : q, d)
+        for (int64_t i = 0; i < K; ++i) {
+            const double v = (double)xr[i] * xr[i];
+            q += v;
+            d += v * v;
+        }
+        quad += q * q;
+        quad_d += d;
+    }
+    double sq = 0;
+    for (int64_t i = 0; i < K; ++i) {
+        double q = 0;
+        const float* si = s + i * K;
+#pragma omp simd reduction(+ : q)
+        for (int64_t j = 0; j < K; ++j) q += (double)si[j] * si[j];
+        sq += q - (double)si[i] * si[i];
+    }
+    if (!(sq > 0)) return 1.0;
+    const double var = ((quad - quad_d) / (double)n - sq) / (double)(n - 1);
+    return std::min(1.0, std::max(0.0, var / sq));
+}
+
+bool calib_has_rows(const char* name) { return name && *name && row_gram(own_stem(name)); }
+
+int calib_put_rows(const char* name, int64_t K, int64_t n, const float* rows) {
+    if (!name || !*name || n < 0) return RAD_E_INVAL;
+    const std::string stem = own_stem(name);
+    RowGrams& r = row_grams();
+    if (n == 0) {                        /* a release, whatever K it names */
+        std::lock_guard<std::mutex> lk(r.mu);
+        r.g.erase(stem);
+        return RAD_OK;
+    }
+    if (K <= 0 || !rows || K > INT32_MAX || n > INT32_MAX) return RAD_E_INVAL;
+    auto h = std::make_shared<std::vector<float>>((size_t)(K * K));
+    float* s = h->data();
+    mean_gram(rows, n, K, s);
+    const float keep = (float)(1.0 - gram_shrinkage(rows, n, K, s));
+    double trace = 0;
+    for (int64_t i = 0; i < K; ++i) trace += s[i * K + i];
+    if (!std::isfinite(trace) || !(trace > 0)) return RAD_E_INVAL;
+    for (int64_t i = 0; i < K; ++i) {
+        const float d = s[i * K + i];
+#pragma omp simd
+        for (int64_t j = 0; j < K; ++j) s[i * K + j] *= keep;
+        s[i * K + i] = d;
+    }
+    std::lock_guard<std::mutex> lk(r.mu);
+    r.g[stem] = std::move(h);
+    return RAD_OK;
+}
+
 int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domain,
               std::vector<double>* acc) {
+    if (const Gram own = row_gram(stem)) {
+        const bool tiles = domain == 0 ||
+                           (domain >= 2 && (domain & (domain - 1)) == 0 && K % domain == 0);
+        if ((int64_t)own->size() != K * K || !tiles) {
+            std::fprintf(stderr, "libquant: the calibration rows given for '%s' do not fit K=%lld in "
+                                 "domain %lld\n", stem.c_str(), (long long)K, (long long)domain);
+            return 0;
+        }
+        std::vector<double> h(own->begin(), own->end());
+        if (domain != 0) {
+            rotate_gram(h, K, domain);
+            for (double& x : h) x = (double)(float)x;
+        }
+        if (acc->empty()) acc->swap(h);
+        else for (size_t i = 0; i < h.size(); ++i) (*acc)[i] += h[i];
+        return 1;
+    }
     /* Sum every rank's file. Under expert parallelism a rank's `down` Hessian covers only tokens
      * routed to its own experts, so no single file holds the layer's distribution. The gate_up
      * files are duplicated across ranks; summing them scales H by the rank count, which every
@@ -365,6 +497,7 @@ int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domai
 std::string calib_resolve(const char* dir, const char* name, int64_t K) {
     const std::string pooled = calib_stem(name);
     const std::string own = own_stem(name);
+    if (own != pooled && row_gram(own)) return own;
     if (!dir || !*dir || own == pooled) return pooled;
     const int64_t rows = calib_rows(dir, own);
     if (rows >= kOwnRowsPerK * K) return own;
@@ -376,7 +509,9 @@ std::string calib_resolve(const char* dir, const char* name, int64_t K) {
 }
 
 Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, const char* who) {
-    if (!dir || !*dir || !name || !*name || K <= 0) return nullptr;
+    if (!name || !*name || K <= 0) return nullptr;
+    if (!dir) dir = "";
+    if (!*dir && !row_gram(own_stem(name))) return nullptr;
     const std::string stem = calib_resolve(dir, name, K);
     int found = 0;
     auto read = [&]() -> Gram {

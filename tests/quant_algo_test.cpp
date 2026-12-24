@@ -521,3 +521,114 @@ TEST(a_calibrated_quantiser_refuses_a_grid_it_cannot_serve) {
 }
 
 RAD_TEST_MAIN()
+
+/* ---- a weight's own input rows (rad_quant.h, RadQuantCalibRowsFn) ---- */
+
+namespace {
+
+/* `n` rows of the input H() is the Gram of, from another draw: what a fit has not seen. */
+std::vector<float> input_rows(int64_t n, uint64_t seed) {
+    const std::vector<float> z = draw(n * kC, seed);
+    std::vector<float> x((size_t)(n * kC));
+    for (int64_t t = 0; t < n; ++t)
+        for (int64_t c = 0; c < kC; ++c) {
+            const float* zr = &z[(size_t)(t * kC)];
+            const float amp = (float)std::pow(10.0, (double)((c * 37) % kC) / kC * 2.0) *
+                              ((c % 31 == 3) ? 10.0f : 1.0f);
+            x[(size_t)(t * kC + c)] = (zr[c] + 0.5f * zr[(c + 1) % kC] + 0.25f * zr[(c + 7) % kC]) * amp;
+        }
+    return x;
+}
+
+RadQuantCalibRowsFn rows_hook() {
+    void* lib = dlopen((home() + "/quantizers/libquant.so").c_str(), RTLD_NOLOAD | RTLD_NOW);
+    return lib ? (RadQuantCalibRowsFn)dlsym(lib, "rad_quant_calib_rows") : nullptr;
+}
+
+}  /* namespace */
+
+TEST(an_expert_fits_to_rows_given_in_memory_even_when_they_are_few) {
+    NEED_LIBQUANT();
+    const RadQuantCalibRowsFn give = rows_hook();
+    REQUIRE(give != nullptr);
+    const char* e5 = "blk.6.ffn_down_exps.5.weight";
+    const char* e6 = "blk.6.ffn_down_exps.6.weight";
+    /* Rotated, as an IQR expert is, and not. */
+    for (const char* tf : { "none", "fwht128" }) {
+        auto run = [&](const char* algo, const char* name) {
+            Opts o;
+            o.s("codes", "i4").i("group", 128).s("scale", "f16");
+            if (std::strcmp(tf, "none") != 0) o.s("transform", tf);
+            if (std::strcmp(algo, "rtn") != 0) o.s("calib", calib_dir().c_str());
+            return quantise(quantizer(algo), o, name, kR, kC, weight());
+        };
+        const Quantised r = run("rtn", e5), before = run("gptq", e5);
+        REQUIRE_EQ(r.status, RAD_OK);
+        REQUIRE_EQ(before.status, RAD_OK);               /* no Gram: rounded to nearest */
+        const double er = out_err(weight(), decode(r, kR, kC));
+        double was = 0;
+        /* Sixteen rows a channel, one, a quarter: each still beats rounding on the input's true
+         * second moment, and more rows never do worse. */
+        for (const int64_t n : { (int64_t)16 * kC, kC, kC / 4 }) {
+            const std::vector<float> x = input_rows(n, 900 + (uint64_t)n);
+            REQUIRE_EQ(give(e5, kC, n, x.data()), RAD_OK);
+            const Quantised a = run("gptq", e5);
+            REQUIRE_EQ(a.status, RAD_OK);
+            const double ratio = out_err(weight(), decode(a, kR, kC)) / er;
+            std::fprintf(stderr, "    %s, %lld rows for %lld channels: output error %.3f of rtn's\n",
+                         tf, (long long)n, (long long)kC, ratio);
+            CHECK(ratio < 1.0);
+            CHECK(ratio >= was);
+            was = ratio;
+            /* Its neighbour has none of them. */
+            CHECK(same_planes(run("gptq", e6), before));
+        }
+        CHECK_EQ(give(e5, 0, 4, weight().data()), RAD_E_INVAL);
+        /* Given rows need no calibration directory. */
+        {
+            Opts o;
+            o.s("codes", "i4").i("group", 128).s("scale", "f16").s("calib", "");
+            if (std::strcmp(tf, "none") != 0) o.s("transform", tf);
+            const Quantised held = quantise(quantizer("gptq"), o, e5, kR, kC, weight());
+            if (held.status == RAD_OK) CHECK(same_planes(held, run("gptq", e5)));
+        }
+        /* rad-convert's release names no K. */
+        CHECK_EQ(give(e5, 0, 0, nullptr), RAD_OK);
+        CHECK(same_planes(run("gptq", e5), before));
+    }
+    const std::vector<float> zero((size_t)(4 * kC), 0.0f);
+    CHECK(give(e5, kC, 4, zero.data()) < 0);
+}
+
+TEST(a_trellis_expert_with_zero_units_and_its_own_rows_decodes_them_to_nothing) {
+    NEED_LIBQUANT();
+    const RadQuantCalibRowsFn give = rows_hook();
+    REQUIRE(give != nullptr);
+    const char* up = "blk.6.ffn_gate_up_exps.5.weight";
+    /* The last block of rows is zero units, as --expert-widths fills an expert up. */
+    std::vector<float> w = draw(2 * kC * kC, 77);
+    const int64_t R = 2 * kC, live = R - 70;
+    std::fill(w.begin() + live * kC, w.end(), 0.0f);
+    const std::vector<float> x = input_rows(2 * kC, 5);
+    REQUIRE_EQ(give(up, kC, 2 * kC, x.data()), RAD_OK);
+    Opts o;
+    o.s("codes", "u3").i("tcq", 16).s("tcq_code", "mad").i("tcq_rows", 512).s("block", "1x*")
+     .s("scale", "f32").s("transform", "fwht128").f("tcq_gain", 1.08).f("damp", 0.01)
+     .i("tcq_order", 1).s("calib", calib_dir().c_str());
+    const Quantised q = quantise(quantizer("gptq"), o, up, R, kC, w);
+    REQUIRE_EQ(q.status, RAD_OK);
+    const std::vector<float> d = decode(q, R, kC);
+    REQUIRE(!d.empty());
+    double z = 0, e = 0, n = 0;
+    for (int64_t i = 0; i < R * kC; ++i) {
+        const double di = d[(size_t)i], wi = w[(size_t)i];
+        REQUIRE(std::isfinite(di));
+        if (i >= live * kC) z = std::max(z, std::fabs(di));
+        else { e += (di - wi) * (di - wi); n += wi * wi; }
+    }
+    std::fprintf(stderr, "    live rows' relative error %.3f, largest value in a zero row %.3g\n",
+                 std::sqrt(e / n), z);
+    CHECK(z < 1e-6);
+    CHECK(std::sqrt(e / n) < 0.35);
+    CHECK_EQ(give(up, kC, 0, nullptr), RAD_OK);
+}

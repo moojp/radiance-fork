@@ -410,6 +410,9 @@ extern "C" const RadQuantizerInfo* rad_quant_at(int i) {
     return (i >= 0 && i < rad_quant_count()) ? table()[(size_t)i] : nullptr;
 }
 extern "C" int rad_quant_devices(const int* ids, int n) { return lq::gpu_set_devices(ids, n); }
+extern "C" int rad_quant_calib_rows(const char* name, int64_t K, int64_t n, const float* rows) {
+    return lq::calib_put_rows(name, K, n, rows);
+}
 extern "C" int rad_quant_calib_misses(const char** out, int n, int* n_out) {
     if (n_out) *n_out = (int)lq::calib_miss_names(out, (size_t)(out && n > 0 ? n : 0));
     return (int)lq::calib_miss_count();

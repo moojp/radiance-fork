@@ -70,6 +70,20 @@ int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domai
  * and a model's worth would not fit. */
 Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, const char* who);
 
+/* `n` rows [n, K] of `name`'s own input (domain 0), whose Gram calib_resolve and calib_sum then
+ * answer for this weight whatever `dir` holds; n 0 drops it. The Gram kept is the mean row product
+ * with its off-diagonal scaled by 1 - gram_shrinkage(rows): an expert of K units rarely sees K
+ * rows, and a fit to the raw Gram of fewer reads noise as correlation (kOwnRowsPerK). */
+int calib_put_rows(const char* name, int64_t K, int64_t n, const float* rows);
+/* Whether rows are held for `name`: a fit then needs no calibration directory. */
+bool calib_has_rows(const char* name);
+
+/* The share of the off-diagonal that is sampling noise, in [0, 1]: Schafer and Strimmer's
+ * intensity for shrinking a second moment S = X^T X / n towards its diagonal, the summed variance
+ * of the off-diagonal entries over their summed square. `s` is S (K x K, both triangles). 1 for
+ * fewer than two rows. */
+double gram_shrinkage(const float* rows, int64_t n, int64_t K, const float* s);
+
 /* The weights a calibrated fit found no Hessian for: every one is a fit that became
  * round-to-nearest. calib_gram notes its own misses; gptq reads the Gram through calib_sum
  * directly (lq_gptq.cpp) and notes through calib_note_missing, which every caller may use.
