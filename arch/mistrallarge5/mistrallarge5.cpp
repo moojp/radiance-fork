@@ -66,6 +66,7 @@
 #include "rad_block_wide_resid.h"
 #include "rad_block_gdp.h"
 #include "rad_block_sdsa.h"
+#include <arch/rad_expert_order.h>
 #include "rad_block_latent_moe.h"
 #include "chat.h"
 #include "rad_block_vision.h"
@@ -479,6 +480,9 @@ struct Model {
     bool      have_probed_mtp_moe = false;
     NemoChonkFfnShape    mtp_moe_shape{};
     NemoChonkMoe::Config mtp_moe_cfg{};
+    /* Per MoE layer (by Block::ffn_at), its expert labels where it holds more than one rate and the
+     * ranks own whole experts (moe_order); empty otherwise. */
+    std::vector<std::vector<int32_t>> moe_order;
     NemoChonkMoe::Wire   mtp_moe_wire{};
     bool                 own_mtp_moe_wire = false;
     int64_t              mtp_local_eff_w = 0;
@@ -756,6 +760,38 @@ static int probe_trunk(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
                     NemoChonkMoe::local_expert_ff(m.g, m.mtp_moe_shape, m.mtp_moe_cfg);
             }
         }
+    }
+    return RAD_OK;
+}
+
+/* A layer whose experts are stored at several rates (code widths, or widths left after dropping dead
+ * units) needs each rate in one run of a rank's labels; one that has a single rate keeps the
+ * checkpoint's numbering. One rank owns every expert and MoeQ relabels the layer itself; a width
+ * split gives every rank a slice of each. */
+static int moe_order(RadBuilder* b, Model& m, int world) {
+    m.moe_order.clear();
+    if (world < 2 || !m.s.n_moe || m.moe_cfg.width_split || m.calib_out_dir) return RAD_OK;
+    const int64_t ne = m.s.moe.experts;
+    std::vector<int64_t> base((size_t)world), count((size_t)world);
+    for (int r = 0; r < world; ++r) {
+        NemoChonkMoe::Config c;
+        RAD_ARCH_TRY(NemoChonkMoe::expert_window(m.s.moe, world, r, &c));
+        base[(size_t)r] = c.expert_base;
+        count[(size_t)r] = c.n_expert;
+    }
+    std::vector<float> share((size_t)ne);
+    for (const Layer& lay : m.layers) {
+        if (lay.bl.ffn != 'E') continue;
+        const int j = lay.bl.ffn_at;
+        std::vector<int> rate;
+        RAD_ARCH_TRY(MoeQ::rate_groups(b, m.nm, j, ne, &rate));
+        if (*std::max_element(rate.begin(), rate.end()) == 0) continue;
+        const int st = rad_expert_profile(b, j, share.data(), ne);
+        if (st < 0 && st != RAD_E_NOTFOUND) return st;
+        if (m.moe_order.size() <= (size_t)j) m.moe_order.resize((size_t)j + 1);
+        if (!expert_order_by_rate(rate, st < 0 ? nullptr : share.data(), base, count,
+                                  &m.moe_order[(size_t)j]))
+            return RAD_E_INVAL;
     }
     return RAD_OK;
 }
@@ -1129,6 +1165,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize(s.blocks.size());
     for (size_t k = 0; k < s.blocks.size(); ++k) m.layers[k].bl = s.blocks[k];
     RAD_ARCH_TRY(probe_trunk(b, m, meta, ctx, world));
+    RAD_ARCH_TRY(moe_order(b, m, world));
     /* A container converted before the head was declared (or with --max-spec 0) has none of its
      * tensors. Only a serve reads a container (rad-convert reads the checkpoint, which has them),
      * so this is a speculative serve: refused by name rather than left to the missing weight.
@@ -1297,6 +1334,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             NemoChonkMoe::Config lc = lay.moe_cfg;
             lc.own_reduce = !fuse_ar_wres;
             lc.overlap_lane = lane1_win && fuse_ar_wres;
+            if ((size_t)j < m.moe_order.size() && !m.moe_order[(size_t)j].empty())
+                lc.expert_order = m.moe_order[(size_t)j].data();
             if (m.calib_out_dir && j >= m.calib_layer_lo && j < m.calib_layer_hi) {
                 lc.calib = true;
                 lc.calib_dir = m.calib_out_dir;

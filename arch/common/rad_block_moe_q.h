@@ -154,6 +154,12 @@ struct MoeQ {
          * expert_base + e and checkpoint expert expert_ids[e]. Null: expert_base + e for both. It
          * names the weights only; the scatter, offsets and counts stay in router labels. */
         const int32_t* expert_ids = nullptr;
+        /* The whole layer's labels, for an architecture that leaves the router to this block: label
+         * j is checkpoint expert expert_order[j], over all n_expert_all (rad_expert_order.h). The
+         * block takes this rank's window of it as `expert_ids` and reads its own router in the same
+         * order. Null: the checkpoint's numbering. Excludes `expert_ids`, `ext_router` and `calib`,
+         * and must outlive declare(). */
+        const int32_t* expert_order = nullptr;
         int64_t top_k        = 0;
         int64_t n_ff_exp     = 0;   /* one expert's intermediate width, per rank */
         /* This rank's slice of each routed expert when the width does not halve into whole fp8
@@ -716,6 +722,9 @@ struct MoeQ {
         EFmt        ef{ 0, nullptr, 0, 0, nullptr };
         RadEncoding enc{};
     };
+    /* The formats whose experts may each have a width of their own (Serve::ff): MXFP4, and the
+     * trellis, whose width is a whole number of its runs. */
+    static bool has_own_width(int f) { return f == 8 || f == 11; }
     static bool same_serve(const Serve& a, const Serve& b) {
         const auto seq = [](const char* x, const char* y) {
             return x == y || (x && y && !std::strcmp(x, y));
@@ -742,6 +751,11 @@ struct MoeQ {
     struct Cohort {
         int64_t base = 0, len = 0;
         int64_t w_local = 0;  /* per-rank intermediate width when cohort is narrower than layer max */
+        /* A narrower trellis cohort's columns of the expert activation and of its scales (0: all
+         * of them): the buffers are as wide as the widest cohort, and moe_gemm_iqr takes the
+         * operand's width for its own, with the buffer's as the pitch. The columns past it hold
+         * whatever was there, and only this cohort's down GEMM reads these rows. */
+        int64_t view = 0, view_s = 0;
         Serve   s[2]{};
         rad_op  op[2] = { 0, 0 };                             /* gate_up, down */
         rad_op  op_gu_relu2_fp8 = 0;
@@ -896,6 +910,15 @@ inline int MoeQ::rate_groups(RadBuilder* b, Names& nm, int l, int64_t n, std::ve
             s[i].ef  = efmt_of(f < 0 ? 0 : f, enc);
             s[i].enc = enc;
         }
+        /* Experts of one form and two widths are two rates: declare() gives each its own GEMM. */
+        if (s[0].f == s[1].f && has_own_width(s[0].f)) {
+            int64_t  sh[RAD_MAX_RANK]{};
+            uint32_t rk = 0;
+            RadEncoding enc{};
+            if (rad_weight_encoding(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, (long long)e),
+                                    &enc, sh, &rk) == RAD_OK && rk == 2)
+                s[0].ff = s[1].ff = sh[0];
+        }
         (*group)[(size_t)e] = (int)cohort_of(ex_gu, ex_dn, s[0], s[1]);
     }
     return RAD_OK;
@@ -1020,6 +1043,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         return RAD_E_INVAL;
     /* The expert slice must lie inside the model, or tokens routed past it are silently dropped. */
     if (c.expert_base < 0 || c.expert_base + c.n_expert > c.n_expert_all) return RAD_E_INVAL;
+    if (c.expert_order) {
+        if (c.expert_ids || c.ext_router || c.calib || (c.sigmoid_router && c.n_group > 1)) {
+            fprintf(stderr, "radiance: layer %d: an expert order for the block's own router needs an "
+                            "ungrouped selection and no calibration tap\n", l);
+            return RAD_E_INVAL;
+        }
+        c.expert_ids = c.expert_order + c.expert_base;
+    }
     if (c.rows <= 0) c.rows = g.max_tok;
     /* A rank whose slice of the shared arm is empty (see Config) declares no arm, and the
      * all-reduce carries the others' share. */
@@ -1104,6 +1135,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     prot.clear();
     cohorts.clear();
     label_ids.clear();
+    if (c.expert_order) label_ids.assign(c.expert_order, c.expert_order + c.n_expert_all);
     /* Per expert, what serves it, projection by projection; the loop that fills these, and the
      * layer's own format rules, is the block below. */
     std::vector<Serve> srv_gu((size_t)ne), srv_dn((size_t)ne);
@@ -1170,7 +1202,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const char* names[2];
             fmt_of(e, enc, fe, names);
             int64_t eff_full = 0;
-            if (fe[0] == 8 && fe[1] == 8) {
+            if (fe[0] == fe[1] && has_own_width(fe[0])) {
                 int64_t sh0[8]{}, sh1[8]{};
                 uint32_t rk0 = 0, rk1 = 0;
                 RadEncoding e0{}, e1{};
@@ -2230,6 +2262,15 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             : decl_q("moe_gemm_q", p2, (int)(sizeof p2 / sizeof *p2) - cut, tab, false,
                      (ep_no_tail || !is_last_co) && co.s[1].f == 8);
         co.op[1] = rw(b, h, {down_eff.cq(), down_eff.cs(), w.sorted, w.eoff}, {w.edn});
+        if (co.s[1].f == 11 && w0 < c.n_ff_exp && co.w_local > 0) {
+            if (gu != 1) {
+                fprintf(stderr, "radiance: layer %d: gated trellis experts of two widths have no "
+                                "activation layout\n", l);
+                return RAD_E_UNSUPPORTED;
+            }
+            co.view = w0;
+            co.view_s = w0 / dn_g;
+        }
     }
     op_dn = cohorts.empty() ? 0 : cohorts[0].op[1];
     /* ---- The protected experts' own GEMM pair. Their weights belong to the layer group, not to
@@ -2976,12 +3017,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             RadOperand o[16];
             size_t n = 0;
             o[n++] = in_q, o[n++] = in_s;
+            if (which == 1) o[0].cols = co.view, o[1].cols = co.view_s;
             for (int q = 0; q < (ncls == 4 ? 4 : 2); ++q) {
                 if (q == 1) o[n++] = brows(w.sorted, rows * k), o[n++] = coff;
                 o[n++] = RAD_WTAB(wt[(size_t)(b + q)], nq[q]);
                 o[n++] = RAD_WTAB(ws[(size_t)(b + q)], nq[q]);
             }
             o[n++] = out;
+            if (which == 0) o[n - 1].cols = co.view;
             if (split_on) o[n++] = sp;
             rad_issue(c_, co.op[which], o, (int)n, rows);
         }

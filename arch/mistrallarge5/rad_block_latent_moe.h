@@ -330,6 +330,9 @@ struct NemoChonkMoe {
          * parity-balanced whole trellis-run slices when expert_ff / world falls mid-run) of all
          * experts instead of whole experts, eliminating worst-case token-routing load imbalance. */
         bool        width_split = false;
+        /* This layer's expert labels (MoeQ::Config::expert_order), all of the model's; null: the
+         * checkpoint's numbering. */
+        const int32_t* expert_order = nullptr;
         int64_t     ff_lo[2] = { 0, 0 }, ff_hi[2] = { 0, 0 };
     };
     struct Wire {
@@ -777,6 +780,7 @@ struct NemoChonkMoe {
         }
         if (cfg.expert_a8 ? !(ms.cfg.expert_iqr || ms.cfg.expert_i8) : !ms.cfg.expert_mx)
             return RAD_E_DTYPE;
+        ms.cfg.expert_order = cfg.expert_order;
         /* Probe fc2 before declaring the latent norm so we know whether fc2 consumes the BF16
          * plane (`w.ln.x`) or rotated int8 codes (`w.ln.cq`), and whether column sharding is valid
          * (only quantized gemm_nt_q supports column-sliced inputs). */

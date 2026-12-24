@@ -8,6 +8,7 @@
 #include "plugin_loader.h"
 
 #include "../arch/mistrallarge5/rad_block_latent_moe.h"
+#include "../arch/common/rad_expert_order.h"
 
 #include <algorithm>
 #include <map>
@@ -686,3 +687,182 @@ TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
 }
 
 RAD_TEST_MAIN()
+
+/* ---- trellis experts at more than one code width and expert width (rates_and_widths) ---- */
+
+namespace {
+
+/* IQR-V4's feed-forward form: a MAD trellis at `codes`, one f32 scale a row, rotated. */
+RadEncoding trellis_enc(uint32_t codes) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", codes, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+    e.plane[t].block[0] = 512;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* Nano's 512 experts, 4096 wide: the first eighth 1536 wide, scattered (every eighth expert), and
+ * the rest whole. */
+int64_t test_width(int64_t e) { return e % 8 == 3 ? 1536 : 4096; }
+
+void trellis_encs(RadBuilder& b, int layers) {
+    b.encs = { { "ffn_gate_up_exps", trellis_enc(RAD_U3) }, { "ffn_down_exps", trellis_enc(RAD_U3) } };
+    for (int l = 1; l <= layers; ++l)
+        for (int64_t e = 0; e < 512; ++e) {
+            const std::string p = "blk." + std::to_string(l) + ".ffn_", n = std::to_string(e);
+            b.shapes[p + "gate_up_exps." + n + ".weight"] = { test_width(e), 768 };
+            b.shapes[p + "down_exps." + n + ".weight"] = { 768, test_width(e) };
+        }
+}
+
+struct Windows { std::vector<int64_t> base, count; };
+Windows even_windows(int64_t n, int world) {
+    Windows w;
+    for (int r = 0; r < world; ++r) { w.base.push_back(r * n / world); w.count.push_back(n / world); }
+    return w;
+}
+
+}  /* namespace */
+
+TEST(expert_order_deals_every_rate_in_even_runs_and_balances_traffic) {
+    std::vector<int> rate(512);
+    std::vector<float> share(512);
+    for (int e = 0; e < 512; ++e) {
+        rate[(size_t)e] = e % 32 == 5 ? 2 : e % 8 == 3 ? 1 : 0;    /* 432, 64, 16 */
+        share[(size_t)e] = 1.0f / (float)(1 + (e * 37) % 512);
+    }
+    for (int world : { 2, 4 })
+        for (const float* sh : { (const float*)share.data(), (const float*)nullptr }) {
+            const Windows w = even_windows(512, world);
+            std::vector<int32_t> o;
+            REQUIRE(expert_order_by_rate(rate, sh, w.base, w.count, &o));
+            std::vector<int> seen(512, 0);
+            for (const int32_t e : o) { REQUIRE(e >= 0 && e < 512); ++seen[(size_t)e]; }
+            CHECK(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }));
+            std::vector<double> load((size_t)world, 0.0);
+            for (int r = 0; r < world; ++r) {
+                int runs = 0, len = 0;
+                for (int64_t j = 0; j < w.count[(size_t)r]; ++j) {
+                    const int32_t e = o[(size_t)(w.base[(size_t)r] + j)];
+                    const bool cut = j == 0 || rate[(size_t)e] !=
+                                     rate[(size_t)o[(size_t)(w.base[(size_t)r] + j - 1)]];
+                    if (cut) { CHECK_EQ(len % 2, 0); len = 0; ++runs; }
+                    ++len;
+                    load[(size_t)r] += share[(size_t)e];
+                }
+                CHECK_EQ(len % 2, 0);
+                CHECK_EQ(runs, 3);
+            }
+            const auto [lo, hi] = std::minmax_element(load.begin(), load.end());
+            if (sh) CHECK(*hi - *lo < 0.25 * *hi);
+        }
+    /* Windows that do not tile the experts are refused. */
+    std::vector<int32_t> o;
+    CHECK(!expert_order_by_rate(rate, nullptr, { 0, 200 }, { 256, 256 }, &o));
+    CHECK(!expert_order_by_rate(rate, nullptr, { 0, 256 }, { 256, 128 }, &o));
+}
+
+TEST(rate_groups_tell_trellis_experts_of_two_widths_apart) {
+    RadBuilder b;
+    trellis_encs(b, 1);
+    Names nm{};
+    std::vector<int> g;
+    REQUIRE_EQ(MoeQ::rate_groups(&b, nm, 1, 512, &g), RAD_OK);
+    for (int64_t e = 0; e < 512; ++e) CHECK_EQ(g[(size_t)e], test_width(e) == 1536 ? 1 : 0);
+    /* All of one width: one group, whatever that width is. */
+    for (auto& [n, sh] : b.shapes) sh[n.find("gate_up") != std::string::npos ? 0 : 1] = 4096;
+    REQUIRE_EQ(MoeQ::rate_groups(&b, nm, 1, 512, &g), RAD_OK);
+    CHECK(std::all_of(g.begin(), g.end(), [](int x) { return x == 0; }));
+}
+
+TEST(mistrallarge5_moe_serves_trellis_experts_at_two_widths_on_one_and_two_ranks) {
+    for (const auto& [world, rank] : { std::pair<int, int>{ 1, 0 }, { 2, 0 }, { 2, 1 } }) {
+        RadBuilder b;
+        trellis_encs(b, 2);
+        std::vector<int32_t> order;
+        MoeRig r;
+        r.cfg.expert_a8 = true;
+        if (world > 1) {
+            Names nm{};
+            std::vector<int> rate;
+            REQUIRE_EQ(MoeQ::rate_groups(&b, nm, 1, 512, &rate), RAD_OK);
+            const Windows w = even_windows(512, world);
+            REQUIRE(expert_order_by_rate(rate, nullptr, w.base, w.count, &order));
+            r.cfg.expert_order = order.data();
+        }
+        REQUIRE_EQ(r.declare(&b, nc_geom(world, rank), 2), RAD_OK);
+        const MoeQ& q = r.layers[0].moe;
+        REQUIRE_EQ(q.cohorts.size(), (size_t)2);
+        const int64_t ne = 512 / world, base = rank * ne;
+        /* Two GEMM pairs a layer: 7/8 of the experts whole, 1/8 at 1536. */
+        for (int l = 0; l < 2; ++l)
+            for (int i = 0; i < 2; ++i) {
+                const RecOp* up = nth_op(b, "moe_gemm_q", l * 4 + i);
+                const RecOp* dn = nth_op(b, "moe_gemm_q", l * 4 + 2 + i);
+                REQUIRE(up && dn);
+                const int64_t W = pint(up, "N");
+                CHECK(W == 4096 || W == 1536);
+                CHECK_EQ(pint(up, "N_odd"), W);
+                CHECK_EQ(pint(up, "K"), 768);
+                CHECK_EQ(pint(dn, "N"), 768);
+                CHECK_EQ(pint(dn, "K"), W);
+                CHECK_EQ(pint(dn, "K_odd"), W);
+                CHECK_EQ(pint(up, "n_expert"), W == 4096 ? ne * 7 / 8 : ne / 8);
+                CHECK_EQ(pint(dn, "n_expert"), pint(up, "n_expert"));
+            }
+        /* Every declared expert has its own stored shape, and the router's rows, its correction and
+         * the experts agree on one order. */
+        int64_t held = 0;
+        for (int64_t e = 0; e < 512; ++e) {
+            const RecWeight* w = find_w(b, nm_exp(1, e));
+            if (!w) continue;
+            ++held;
+            CHECK_EQ(w->d.shape[0], test_width(e));
+        }
+        CHECK_EQ(held, ne);
+        int routed = 0;
+        for (const RecWeight& w : b.weights) {
+            if (w.row_order.empty()) continue;
+            ++routed;
+            REQUIRE_EQ(w.row_order.size(), (size_t)512);
+            for (int64_t j = 0; j < ne; ++j)
+                CHECK_EQ((long long)w.row_order[(size_t)(base + j)], q.gid(j));
+        }
+        CHECK_EQ(routed, 4);   /* the projection and the score bias, two layers */
+        g_moe = &r;
+        for (const auto& k : step_kits(b)) {
+            auto v = run_passes(b, moe_step, { k.get() }, rank, world);
+            CHECK_PASSES(b, v);
+            /* The kernel takes an operand's width for its own, so the narrow cohort's activation is
+             * a column view of the shared buffer: gate_up's output, down's codes and scales. */
+            int seen = 0;
+            for (const auto& c : v)
+                for (const RecIssue& is : c->issues) {
+                    const RecOp* op = b.op_of(is.op);
+                    if (!op || op->op != "moe_gemm_q") continue;
+                    const bool up = pint(op, "K") == 768;
+                    const int64_t W = pint(op, up ? "N" : "K"), want = W == 1536 ? 1536 : 0;
+                    REQUIRE(is.opd.size() >= 9);
+                    CHECK_EQ(is.opd[8].cols, up ? want : 0);
+                    CHECK_EQ(is.opd[0].cols, up ? 0 : want);
+                    CHECK_EQ(is.opd[1].cols, up ? 0 : want / pint(op, "a_group"));
+                    seen += want > 0;
+                }
+            CHECK(seen > 0);
+        }
+    }
+}
+
+TEST(mistrallarge5_moe_refuses_two_widths_on_two_ranks_without_an_order) {
+    RadBuilder b;
+    trellis_encs(b, 1);
+    MoeRig r;
+    r.cfg.expert_a8 = true;
+    CHECK_EQ(r.declare(&b, nc_geom(2, 0)), RAD_E_UNSUPPORTED);
+}
