@@ -705,6 +705,15 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             for (int e = 0; e < 8; ++e) sc[e] = FOLDQ ? s[e] : s[e] * mul;
 
             const int kbase = k0 + mt * 16 + 8 * h;
+            if constexpr (HEAD_DIM == 128 && GQA == 16 && I8) {
+                if (a.window < 0) {
+                    const int pyr_end = a.seqused_k[1];
+                    if (pyr_end > 64 && kbase >= 64 && kbase < pyr_end) {
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) sc[e] += 2.0f; /* exact log2(4) for 4x TMU pyramid */
+                    }
+                }
+            }
             if (!MSKIP || wave_any(kbase + 7 > klimit) || (WIN && wave_any(kbase < wlo)) ||
                 (TREE && wave_any(trow && kbase + 7 >= tbase))) {
                 #pragma unroll

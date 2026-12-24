@@ -20,6 +20,10 @@
 // launchers below.
 #include "r4d.h"
 #include "r4d_attn_args.h"
+#if R4D_ATTN_GQA == 16 && R4D_ATTN_H128
+#include "r4d_bvh8_sparse_nope.h"
+#include "r4d_tmu_pyramid_nope.h"
+#endif
 #include "r4d_emit.h"
 #include "r4d_common.h"
 #include <cmath>
@@ -293,6 +297,96 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                            : G8_MAX_DECODE_ROWS;
     if (rows > MAX_ROWS) return -4;
     const int nw = (rows + 15) / 16;
+#if R4D_ATTN_GQA == 16 && R4D_ATTN_H128
+    R4DArgs sparse_args;
+    if constexpr (HEAD_DIM == 128 && G8_GQA == 16 && (XOPT & O_KVI8) != 0) {
+        const int pyr_min = r4d_tmu_pyr::pyr_min_ctx_env();
+        if (pyr_min > 0 && a->window == 0 && a->num_seqs == 1 && a->q_len <= 16 &&
+            a->kv && a->block_table && a->seqused_k && a->max_ctx >= pyr_min) {
+            if (auto* pst = r4d_tmu_pyr::get_pyr_state(a->kv, a->max_blocks,
+                                                       a->kv_block_stride, a->kv_head_stride)) {
+                const uint32_t pmask = r4d_tmu_pyr::pyr_layer_mask_env();
+                const bool p_en = (pst->layer_ord >= 0 && pst->layer_ord < 32)
+                               && ((pmask & (1u << pst->layer_ord)) != 0u);
+                if (p_en) {
+                    (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_dequant_k,
+                                   dim3(128), dim3(128), 0,
+                                   (const uint8_t*)a->kv, a->block_table, a->seqused_k,
+                                   a->kv_block_stride, a->kv_head_stride,
+                                   pst->d_pyr_kv, pst->d_stage_k, pst->d_stage_v,
+                                   pst->d_built, pyr_min);
+                    (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_sample4x_k,
+                                   dim3(128), dim3(128), 0,
+                                   a->block_table, a->seqused_k,
+                                   a->kv_block_stride, a->kv_head_stride,
+                                   pst->d_stage_k, pst->d_stage_v, pst->d_pyr_kv,
+                                   pst->d_built, pyr_min);
+                    (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_salient_score_k,
+                                   dim3(128), dim3(256), 0,
+                                   (const uint16_t*)a->q, (const uint8_t*)a->kv, a->block_table,
+                                   a->seqused_k, a->kv_block_stride, a->kv_head_stride,
+                                   pst->d_sal_scores, pst->d_built, pyr_min);
+                    (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_salient_pack_k,
+                                   dim3(1), dim3(256), 0,
+                                   (const uint8_t*)a->kv, a->block_table, a->seqused_k,
+                                   a->kv_block_stride, pst->d_sal_scores, pst->d_sal_mask,
+                                   pst->d_pyr_kv, pst->d_built, pyr_min);
+                    (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_copy_recent_k,
+                                   dim3(128), dim3(128), 0,
+                                   (const uint8_t*)a->kv, a->block_table, a->seqused_k,
+                                   a->kv_block_stride, pst->d_pyr_kv, pst->d_su, pst->d_built, pyr_min);
+                    sparse_args = *a;
+                    sparse_args.kv          = pst->d_pyr_kv;
+                    sparse_args.block_table = pst->d_bt;
+                    sparse_args.seqused_k   = pst->d_su;
+                    /* Signal +2.0f (log2(4)) softmax bias for [64 .. ctx - (kProtected+kRecent)*16)
+                     * ONLY when seq_len >= pyr_min (safe: at 32K < 96K, window stays 0 if max_ctx < pyr_min;
+                     * wait: since a->max_ctx can be 262K, gate window < 0 on ctx >= pyr_min/4 in decode!) */
+                    sparse_args.window = -(r4d_tmu_pyr::kProtectedBlocks + r4d_tmu_pyr::kRecentBlocks) * 16;
+                    a = &sparse_args;
+                }
+            }
+        }
+        const int topk = (pyr_min == 0) ? r4d_bvh8_nope::sparse_topk_env() : 0;
+        if (topk > 0 && a->window == 0 && a->num_seqs == 1 && a->q_len <= 16 &&
+            a->kv && a->block_table && a->seqused_k) {
+            if (auto* st = r4d_bvh8_nope::get_layer_state(a->kv, a->max_blocks)) {
+                const uint32_t lmask = r4d_bvh8_nope::sparse_layer_mask_env();
+                const int min_ctx = r4d_bvh8_nope::sparse_min_ctx_env();
+                const bool layer_enabled = (st->layer_ord >= 0 && st->layer_ord < 32)
+                                        && ((lmask & (1u << st->layer_ord)) != 0u);
+                if (layer_enabled && (min_ctx == 0 || a->max_ctx >= min_ctx)) {
+                    (void)R4D_EMIT(stream, r4d_bvh8_nope::bvh8_nope_update_k,
+                                   dim3(64), dim3(128), 0,
+                                   (const uint8_t*)a->kv, a->block_table, a->seqused_k,
+                                   a->kv_block_stride, a->kv_head_stride,
+                                   st->d_kmin, st->d_kmax, st->d_kscale, st->d_blk_p3,
+                                   st->d_built, st->max_blocks);
+                    (void)R4D_EMIT(stream, r4d_bvh8_nope::bvh8_nope_commit_built_k,
+                                   dim3(1), dim3(1), 0,
+                                   a->block_table, a->seqused_k, st->d_built, st->max_blocks);
+                    (void)R4D_EMIT(stream, r4d_bvh8_nope::bvh8_nope_score_k,
+                                   dim3(32), dim3(256), 0,
+                                   (const uint16_t*)a->q, a->q_len, a->q_ld,
+                                   st->d_kmin, st->d_kmax, st->d_kscale, a->seqused_k,
+                                   st->d_scores, st->d_mask, topk, st->max_blocks, min_ctx,
+                                   r4d_bvh8_nope::sparse_nq_env());
+                    (void)R4D_EMIT(stream, r4d_bvh8_nope::bvh8_nope_compact_k,
+                                   dim3(1), dim3(256), 0,
+                                   a->block_table, a->seqused_k, st->d_mask,
+                                   st->d_bt, st->d_su, topk, st->max_blocks, min_ctx);
+                    sparse_args = *a;
+                    sparse_args.block_table = st->d_bt;
+                    sparse_args.seqused_k   = st->d_su;
+                    const int keep_tok = (r4d_bvh8_nope::kSinkBlocks + topk * 2 + r4d_bvh8_nope::kRecentBlocks) * 16;
+                    if ((min_ctx == 0 || a->max_ctx >= min_ctx * 2) && sparse_args.max_ctx > keep_tok)
+                        sparse_args.max_ctx = keep_tok;
+                    a = &sparse_args;
+                }
+            }
+        }
+    }
+#endif
     int splits = r4d_decode_splits(a, G8_D_TILE);
 
     /* The prefill form (r4d_attn_usel.h): the union builder, the tiled attention and the decode
