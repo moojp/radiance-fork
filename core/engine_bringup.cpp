@@ -3731,6 +3731,128 @@ int Engine::start() {
      * have an address and before any step can read them. */
     RAD_TRY(lora_start());
 
+    /* Optional Maya-style VRAM/Host-resident router prior (RADIANCE_DS41_ROUTE_PRIOR /
+     * RADIANCE_DS41_HOST_PRIOR): adds a small selection-only bias to router correction vectors
+     * (exp_probs_b / glm_router.correction) for VRAM/HOST resident experts without altering
+     * gating normalization weights. When HeatEngine is active, syncs dynamically on every
+     * promote/demote unless RADIANCE_DS41_ROUTE_PRIOR_STATIC=1. Off unless env var is set. */
+    if (const char* rp_env = std::getenv("RADIANCE_DS41_ROUTE_PRIOR"); rp_env && rp_env[0]) {
+        const float vram_prior = std::strtof(rp_env, nullptr);
+        const char* hp_env = std::getenv("RADIANCE_DS41_HOST_PRIOR");
+        const float host_prior = (hp_env && hp_env[0]) ? std::strtof(hp_env, nullptr) : 0.0f;
+        const char* ep_env = std::getenv("RADIANCE_DS41_ROUTE_PRIOR_EDGE");
+        const bool has_edge = (ep_env && ep_env[0]);
+        const float edge_prior = has_edge ? std::strtof(ep_env, nullptr) : vram_prior;
+        const char* el_env = std::getenv("RADIANCE_DS41_ROUTE_PRIOR_EDGE_LAYERS");
+        const int edge_layers = (el_env && el_env[0]) ? std::atoi(el_env) : 4;
+        const char* st_env = std::getenv("RADIANCE_DS41_ROUTE_PRIOR_STATIC");
+        const bool force_static = (st_env && st_env[0] && st_env[0] != '0');
+        if (vram_prior != 0.0f || host_prior != 0.0f || (has_edge && edge_prior != 0.0f)) {
+            for (auto& r : ranks_) {
+                RAD_TRY(rad_dev_set(r->device));
+                std::unordered_map<int64_t, int32_t> unit_of_key;
+                size_t n_vram = 0, n_host = 0, n_ssd = 0;
+                int min_layer = INT32_MAX, max_layer = -1;
+                for (size_t ui = 0; ui < r->plan.units.size(); ++ui) {
+                    const MoveUnit& mu = r->plan.units[ui];
+                    if (mu.layer < 0 || mu.expert < 0) continue;
+                    if (mu.layer < min_layer) min_layer = mu.layer;
+                    if (mu.layer > max_layer) max_layer = mu.layer;
+                    const int64_t key = ((int64_t)mu.layer << 20) | (int64_t)mu.expert;
+                    auto it = unit_of_key.find(key);
+                    const Tier t = r->heat.enabled() ? r->heat.tier((int32_t)ui) : mu.tier;
+                    if (it == unit_of_key.end()) {
+                        unit_of_key[key] = (int32_t)ui;
+                    } else {
+                        const Tier prev_t = r->heat.enabled() ? r->heat.tier(it->second) : r->plan.units[(size_t)it->second].tier;
+                        if ((int)t < (int)prev_t) it->second = (int32_t)ui;
+                    }
+                }
+                for (const auto& kv : unit_of_key) {
+                    const Tier t = r->heat.enabled() ? r->heat.tier(kv.second) : r->plan.units[(size_t)kv.second].tier;
+                    if (t == Tier::VRAM) ++n_vram;
+                    else if (t == Tier::HostPinned || t == Tier::HostPageable) ++n_host;
+                    else ++n_ssd;
+                }
+                r->route_prior.vram_prior = vram_prior;
+                r->route_prior.host_prior = host_prior;
+                r->route_prior.layers.clear();
+                int64_t total_floats = 0;
+                size_t n_layers_boosted = 0;
+                for (size_t wi = 1; wi < r->program.weights.size(); ++wi) {
+                    const WeightInfo& w = r->program.weights[wi];
+                    if (w.decl.dtype != RAD_F32 || w.decl.rank != 1) continue;
+                    const bool is_corr =
+                        w.name.find("glm_router.correction") != std::string::npos ||
+                        w.name.find("exp_probs_b.bias") != std::string::npos;
+                    if (!is_corr || w.name.find("_vl") != std::string::npos) continue;
+                    int layer = w.decl.group.layer;
+                    if (layer < 0 && w.name.starts_with("blk.")) {
+                        layer = std::atoi(w.name.c_str() + 4);
+                    }
+                    if (layer < 0) continue;
+                    void* dptr = r->ctx.weight_ptr((rad_weight)wi);
+                    if (!dptr) continue;
+                    const int64_t ne = w.decl.shape[0];
+                    if (ne <= 0 || ne > 4096) continue;
+                    const bool is_edge = has_edge && edge_layers > 0 && max_layer >= min_layer &&
+                                         (layer < min_layer + edge_layers || layer > max_layer - edge_layers);
+                    const float layer_prior = is_edge ? edge_prior : vram_prior;
+                    std::vector<float> base((size_t)ne, 0.0f);
+                    RAD_TRY(rad_memcpy_async(base.data(), dptr, ne * (int64_t)sizeof(float), r->ctx.stream()));
+                    RAD_TRY(rad_stream_sync(r->ctx.stream()));
+                    std::vector<float> cur = base;
+                    std::vector<int32_t> u_map((size_t)ne, -1);
+                    std::vector<uint8_t> t_map((size_t)ne, (uint8_t)Tier::SSD);
+                    int mapped = 0, boosted = 0;
+                    for (int64_t e = 0; e < ne; ++e) {
+                        auto it = unit_of_key.find(((int64_t)layer << 20) | e);
+                        if (it == unit_of_key.end()) continue;
+                        const int32_t u = it->second;
+                        const Tier t = r->heat.enabled() ? r->heat.tier(u) : r->plan.units[(size_t)u].tier;
+                        u_map[(size_t)e] = u;
+                        t_map[(size_t)e] = (uint8_t)t;
+                        ++mapped;
+                        if (t == Tier::VRAM && layer_prior != 0.0f) { cur[(size_t)e] += layer_prior; ++boosted; }
+                        else if ((t == Tier::HostPinned || t == Tier::HostPageable) && host_prior != 0.0f) { cur[(size_t)e] += host_prior; ++boosted; }
+                    }
+                    if (boosted > 0) {
+                        RAD_TRY(rad_memcpy_async(dptr, cur.data(), ne * (int64_t)sizeof(float), r->ctx.stream()));
+                        RAD_TRY(rad_stream_sync(r->ctx.stream()));
+                        ++n_layers_boosted;
+                    }
+                    if (mapped > 0 && r->heat.enabled() && !force_static && (layer_prior != 0.0f || host_prior != 0.0f)) {
+                        Rank::RoutePriorLayer rl;
+                        rl.layer = layer;
+                        rl.dptr = dptr;
+                        rl.n_expert = (int32_t)ne;
+                        rl.stage_off = total_floats;
+                        rl.vram_prior = layer_prior;
+                        rl.base = std::move(base);
+                        rl.unit_of = std::move(u_map);
+                        rl.last_tier = std::move(t_map);
+                        total_floats += ne;
+                        r->route_prior.layers.push_back(std::move(rl));
+                    }
+                }
+                bool dyn_ok = false;
+                if (r->heat.enabled() && !force_static && total_floats > 0) {
+                    const int64_t stage_bytes = total_floats * (int64_t)sizeof(float);
+                    r->route_prior.stage[0] = static_cast<float*>(rad_dev_alloc(stage_bytes, RAD_MEM_HOST_PINNED));
+                    r->route_prior.stage[1] = static_cast<float*>(rad_dev_alloc(stage_bytes, RAD_MEM_HOST_PINNED));
+                    if (r->route_prior.stage[0] && r->route_prior.stage[1]) {
+                        r->route_prior.last_tier_epoch = r->heat.tier_epoch();
+                        r->route_prior.enabled = true;
+                        dyn_ok = true;
+                    }
+                }
+                RAD_INFO("ds41 route_prior: rank %d mode=%s boosted=%zu tracked=%zu (mid=%.4f edge=%.4f edge_n=%d host=%.4f; units VRAM=%zu HOST=%zu SSD=%zu)",
+                         r->index, dyn_ok ? "dynamic" : "static", n_layers_boosted, r->route_prior.layers.size(),
+                         vram_prior, edge_prior, has_edge ? edge_layers : 0, host_prior, n_vram, n_host, n_ssd);
+            }
+        }
+    }
+
     /* ---- the loan: the cache's idle blocks, lent to the expert slab in place -----------------
      *
      * Here because it needs the cache's carve (the addresses) and the mover's compute stream

@@ -1217,6 +1217,13 @@ Engine::~Engine() {
         for (int k = 0; k < 2; ++k) {
             if (r->te_cols_stage[k])   rad_dev_free(r->te_cols_stage[k], RAD_MEM_HOST_PINNED);
             if (r->te_boosts_stage[k]) rad_dev_free(r->te_boosts_stage[k], RAD_MEM_HOST_PINNED);
+            if (r->route_prior.stage[k]) rad_dev_free(r->route_prior.stage[k], RAD_MEM_HOST_PINNED);
+        }
+        if (r->route_prior.enabled) {
+            RAD_INFO("ds41 route_prior: rank %d dynamic syncs=%llu layers_uploaded=%llu experts_flipped=%llu",
+                     r->index, (unsigned long long)r->route_prior.sync_calls,
+                     (unsigned long long)r->route_prior.layers_uploaded,
+                     (unsigned long long)r->route_prior.experts_flipped);
         }
     }
     /* The tiering summary, here for the same reason, and only for a dynamic plan. Its per-layer
@@ -1516,6 +1523,50 @@ void Engine::tiering_dispatch(Rank& r, int step) {
         if (r.mover.issue(s, &r.heat) < 0) r.heat.abandon(s);
     }
     (void)r.mover.balance(&r.heat);
+
+    if (r.route_prior.enabled) {
+        const uint64_t epoch = r.heat.tier_epoch();
+        if (epoch != r.route_prior.last_tier_epoch) {
+            r.route_prior.last_tier_epoch = epoch;
+            const int bank = r.route_prior.stage_wr;
+            float* const stage = r.route_prior.stage[bank];
+            std::vector<RadCopySeg> segs;
+            segs.reserve(r.route_prior.layers.size());
+            uint64_t flipped = 0;
+            for (auto& L : r.route_prior.layers) {
+                bool dirty = false;
+                for (int32_t e = 0; e < L.n_expert; ++e) {
+                    const int32_t u = L.unit_of[(size_t)e];
+                    if (u < 0) continue;
+                    const uint8_t t = (uint8_t)r.heat.tier(u);
+                    if (t != L.last_tier[(size_t)e]) {
+                        L.last_tier[(size_t)e] = t;
+                        dirty = true;
+                        ++flipped;
+                    }
+                }
+                if (dirty) {
+                    float* const dst_host = stage + L.stage_off;
+                    for (int32_t e = 0; e < L.n_expert; ++e) {
+                        const uint8_t t = L.last_tier[(size_t)e];
+                        float bias = 0.0f;
+                        if (t == (uint8_t)Tier::VRAM) bias = L.vram_prior;
+                        else if (t == (uint8_t)Tier::HostPinned || t == (uint8_t)Tier::HostPageable)
+                            bias = r.route_prior.host_prior;
+                        dst_host[e] = L.base[(size_t)e] + bias;
+                    }
+                    segs.push_back(RadCopySeg{dst_host, L.dptr, (int64_t)L.n_expert * (int64_t)sizeof(float)});
+                }
+            }
+            if (!segs.empty()) {
+                r.route_prior.stage_wr ^= 1;
+                (void)rad_memcpy_list_async(segs.data(), (int)segs.size(), 0, r.ctx.stream());
+                ++r.route_prior.sync_calls;
+                r.route_prior.layers_uploaded += (uint64_t)segs.size();
+                r.route_prior.experts_flipped += flipped;
+            }
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ --expert-stats

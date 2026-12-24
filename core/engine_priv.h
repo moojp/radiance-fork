@@ -101,6 +101,31 @@ struct Engine::Rank {
     float*    te_boosts_stage[2] = {};
     int       te_stage_wr = 0;
     int64_t   te_rows_cap = 0;
+    /* Dynamic HeatEngine-synced router prior (RADIANCE_DS41_ROUTE_PRIOR): tracks VRAM/Host
+     * promotions & demotions and asynchronously refreshes GPU router correction vectors. */
+    struct RoutePriorLayer {
+        int                  layer = -1;
+        void*                dptr = nullptr;
+        int32_t              n_expert = 0;
+        int64_t              stage_off = 0;
+        float                vram_prior = 0.0f;
+        std::vector<float>   base;
+        std::vector<int32_t> unit_of;
+        std::vector<uint8_t> last_tier;
+    };
+    struct RoutePriorState {
+        bool                         enabled = false;
+        float                        vram_prior = 0.0f;
+        float                        host_prior = 0.0f;
+        uint64_t                     last_tier_epoch = 0;
+        uint64_t                     sync_calls = 0;
+        uint64_t                     layers_uploaded = 0;
+        uint64_t                     experts_flipped = 0;
+        float*                       stage[2] = {};
+        int                          stage_wr = 0;
+        std::vector<RoutePriorLayer> layers;
+    };
+    RoutePriorState route_prior;
     /* The card's step state (sched/advance.h): one StepSlot per scheduler slot, and the sorted
      * end-of-generation ids acceptance stops at. Every rank keeps its own and computes the same
      * values from the same sampled ids. */

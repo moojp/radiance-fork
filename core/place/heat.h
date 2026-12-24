@@ -29,6 +29,7 @@
  */
 #pragma once
 #include "planner.h"
+#include "overseer_shm.h"
 
 #include <string>
 #include <atomic>
@@ -234,6 +235,7 @@ public:
     void set_tier(int32_t unit, Tier t);
     void set_busy(int32_t unit, bool busy);
     Tier tier(int32_t unit) const { return tier_[(size_t)unit]; }
+    uint64_t tier_epoch() const { return tier_epoch_; }
     /* The tier as the HTTP thread may safely read it: set_tier mirrors every change into a
      * relaxed atomic, and /stats and LiveView read the mirror. tier_ itself belongs to the
      * dispatch thread; reading it from another thread mid-step is a data race. */
@@ -298,6 +300,7 @@ private:
     bool       enabled_ = false;
     bool       has_ssd_ = false;
     int32_t    n_layer_ = 0;
+    uint64_t   tier_epoch_ = 0;
     HeatCounters stats_;
 
     /* Heat by position, not by unit. Each layer owns a run of positions whose front is indexed by
@@ -402,6 +405,13 @@ private:
     }
 
     bool warm() const { return (int64_t)stats_.dispatches >= params_.warmup_dispatches; }
+
+    /* Optional out-of-band RTX 3070 NVOFA Overseer (/dev/shm, RADIANCE_OVERSEER_SHM). */
+    RadOverseerShm*      overseer_ = nullptr;
+    int                  overseer_fd_ = -1;
+    uint32_t             overseer_ctrl_seq_ = 0;
+    int                  overseer_max_moves_ = 64;
+    std::vector<int32_t> overseer_row_of_;
 };
 
 }  /* namespace rad */

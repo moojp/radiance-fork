@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace rad {
 
@@ -18,7 +21,7 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     params_ = params;
     if (const char* e = std::getenv("RADIANCE_HEAT_MOVES"); e && e[0]) {
         const int v = std::atoi(e);
-        if (v > 0 && v <= 256) params_.moves_per_step = v;
+        if (v > 0 && v <= 1024) params_.moves_per_step = v;
     }
     if (const char* e = std::getenv("RADIANCE_HEAT_DECAY"); e && e[0]) {
         const float v = std::strtof(e, nullptr);
@@ -194,6 +197,32 @@ int HeatEngine::init(const Plan& plan, const HeatParams& params) {
         return RAD_OK;
     }
     enabled_ = true;
+    overseer_max_moves_ = params_.moves_per_step;
+    overseer_row_of_.assign((size_t)n_layer_, -1);
+    {
+        int row = 0;
+        for (int l = 0; l < n_layer_ && row < kOverseerRows; ++l)
+            if (n_ex_[(size_t)l] > 0) overseer_row_of_[(size_t)l] = row++;
+        if (const char* sp = std::getenv("RADIANCE_OVERSEER_SHM"); sp && sp[0]) {
+            int fd = ::open(sp, O_CREAT | O_RDWR, 0666);
+            if (fd >= 0 && ::ftruncate(fd, (off_t)sizeof(RadOverseerShm)) == 0) {
+                void* m = ::mmap(nullptr, sizeof(RadOverseerShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (m != MAP_FAILED) {
+                    overseer_ = static_cast<RadOverseerShm*>(m);
+                    overseer_fd_ = fd;
+                    overseer_->max_moves.store(overseer_max_moves_, std::memory_order_relaxed);
+                    overseer_->active_layers.store((uint32_t)row, std::memory_order_relaxed);
+                    overseer_ctrl_seq_ = overseer_->ctrl_seq.load(std::memory_order_acquire);
+                    RAD_INFO("heat engine: connected out-of-band overseer shm %s (%d routed rows, cap=%d moves)",
+                             sp, row, overseer_max_moves_);
+                } else {
+                    ::close(fd);
+                }
+            } else if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    }
     RAD_INFO("heat engine: %lld movable units, %d move%s a step, "
              "decay %.3f hysteresis %.2f min-gain %.2f layer-floor %.2f credit cap %.0f admit-heat %.1f",
              (long long)movable, params_.moves_per_step,
@@ -247,6 +276,21 @@ void HeatEngine::observe(int32_t layer, const int32_t* counts, int32_t n_expert,
     const int32_t lo = slot_lo_[l], len = slot_lo_[l + 1] - lo;
     /* Positions past the histogram's or the layer's last expert get no credit. */
     const int32_t n = std::max(0, std::min(n_expert, n_ex_[l]));
+    if (overseer_ && n > 0 && l < overseer_row_of_.size()) {
+        const int32_t r = overseer_row_of_[l];
+        if (r >= 0 && r < kOverseerRows) {
+            uint8_t* dst = overseer_->routing_frame + (size_t)r * kOverseerCols;
+            const int32_t bsz = std::max(1, n / kOverseerCols);
+            for (int c = 0; c < kOverseerCols; ++c) {
+                int32_t sum = 0;
+                const int32_t e0 = c * bsz;
+                const int32_t e1 = std::min(n, e0 + bsz);
+                for (int32_t e = e0; e < e1; ++e) sum += counts[e];
+                const int32_t v = sum * 32;
+                dst[c] = (uint8_t)(v > 255 ? 255 : (v < 0 ? 0 : v));
+            }
+        }
+    }
 
     /* The histogram arrives by DMA and is not in cache. Prefetching every line at once overlaps
      * the misses with each other and with the decay; a caller sweeping layers may prefetch
@@ -345,6 +389,7 @@ void HeatEngine::set_tier(int32_t unit, Tier t) {
     }
     tier_[(size_t)unit] = t;
     tier_pub_.set((size_t)unit, (uint8_t)t);
+    if (was != t) ++tier_epoch_;
     set_place(unit);
     end_invalidate(unit);
 
@@ -531,6 +576,29 @@ int HeatEngine::step(std::vector<Swap>* out) {
     if (!out) return RAD_E_INVAL;
     out->clear();
     if (!enabled_) return RAD_OK;
+    if (const char* fz = std::getenv("RADIANCE_HEAT_FREEZE"); fz && fz[0] && fz[0] != '0') return RAD_OK;
+    static const int heat_cadence = [] {
+        const char* e = std::getenv("RADIANCE_HEAT_CADENCE");
+        const int v = (e && e[0]) ? std::atoi(e) : 1;
+        return (v >= 1 && v <= 64) ? v : 1;
+    }();
+    if (heat_cadence > 1) {
+        static uint64_t cad_tick = 0;
+        if ((cad_tick++ % (uint64_t)heat_cadence) != 0) return RAD_OK;
+    }
+    if (overseer_) {
+        overseer_->step.fetch_add(1, std::memory_order_release);
+        const uint32_t cseq = overseer_->ctrl_seq.load(std::memory_order_acquire);
+        if (cseq != overseer_ctrl_seq_) {
+            overseer_ctrl_seq_ = cseq;
+            const int nm = overseer_->heat_moves.load(std::memory_order_relaxed);
+            const float nh = overseer_->heat_hysteresis.load(std::memory_order_relaxed);
+            const float ng = overseer_->heat_min_gain.load(std::memory_order_relaxed);
+            if (nm >= 1 && nm <= overseer_max_moves_) params_.moves_per_step = nm;
+            if (nh >= 1.0f && nh <= 10.0f) params_.hysteresis = nh;
+            if (ng >= 0.0f && ng <= 100.0f) params_.min_gain = ng;
+        }
+    }
     if (!warm()) { ++stats_.refused; return RAD_OK; }
     const int k = params_.moves_per_step;
     if (k <= 0) return RAD_OK;
