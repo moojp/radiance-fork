@@ -15,6 +15,7 @@
  * keeps what it would have kept anyway and skips the rest. */
 #include "mem/kvtier.h"
 #include "mem/prefix.h"
+#include "mem/vcn_av1_kv.h"
 
 #include "rad_internal.h"
 
@@ -258,6 +259,155 @@ int PrefixCache::write_save(const std::string& path, const SaveSnapshot& snap, F
         return RAD_E_IO;
     }
     std::setvbuf(o.f, nullptr, _IOFBF, 1 << 20);   /* records are a few small fields and a slot */
+
+    /* Optional R9700 VCN 5.0 AV1 (0% CU) compression for i8 GQA KV slots (RADIANCE_PREFIX_VCN_QP). */
+    const int vcn_qp = vcn_kv_qp_env();
+    constexpr int64_t kRowBytesI8 = 260;
+    const bool vcn_eligible = vcn_qp > 0 && !snap.ents.empty() && snap.block_size == 16 &&
+                              snap.slot_bytes > 0 && (snap.slot_bytes % (16 * kRowBytesI8)) == 0;
+    if (vcn_eligible) {
+        const uint64_t t_vcn0 = rad_mono_ns();
+        const uint32_t n_ent = (uint32_t)snap.ents.size();
+        const uint32_t n_planes = (uint32_t)(snap.slot_bytes / (16 * kRowBytesI8));
+        const uint32_t ppf = (n_planes % 2u == 0u) ? 2u : 1u;
+        const uint32_t W = 1024u;
+        const uint32_t H = ppf * 256u;
+        const uint32_t n_groups = n_planes / ppf;
+        const uint32_t n_chunks = (n_ent + 63u) / 64u;
+        const uint32_t n_frames = n_groups * n_chunks;
+
+        std::vector<uint8_t> y_frames((size_t)n_frames * H * W, 128);
+        std::vector<uint8_t> scales((size_t)n_ent * n_planes * 16u * 4u);
+
+        for (uint32_t i = 0; i < n_ent; ++i) {
+            const uint8_t* slot = static_cast<const uint8_t*>(snap.ents[i].data);
+            const uint32_t ch = i / 64u;
+            const uint32_t t_base = (i % 64u) * 16u;
+            for (uint32_t p = 0; p < n_planes; ++p) {
+                const uint32_t grp = p / ppf;
+                const uint32_t sub = p % ppf;
+                uint8_t* frame = y_frames.data() + ((size_t)grp * n_chunks + ch) * H * W;
+                const uint8_t* psrc = slot + (size_t)p * 16u * kRowBytesI8;
+                uint8_t* sdst = scales.data() + ((size_t)i * n_planes + p) * 16u * 4u;
+                for (uint32_t t = 0; t < 16u; ++t) {
+                    const uint8_t* row = psrc + (size_t)t * kRowBytesI8;
+                    const uint32_t col = t_base + t;
+                    for (uint32_t d = 0; d < 256u; ++d) {
+                        const int v = (int)(int8_t)row[d] + 128;
+                        frame[(size_t)(sub * 256u + d) * W + col] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                    }
+                    std::memcpy(sdst + (size_t)t * 4u, row + 256u, 4u);
+                }
+            }
+        }
+
+        std::vector<uint8_t> av1_stream;
+        if (vcn_av1_encode_nv12(y_frames.data(), (int)n_frames, (int)W, (int)H, vcn_qp, &av1_stream)) {
+            /* #140: Also compress sliding-window / drafter checkpoints when ck_bytes is pure 260B/tok i8 KV! */
+            const bool vcn_ck = !snap.cks.empty() && snap.ck_bytes > 0 && (snap.ck_bytes % (16 * kRowBytesI8)) == 0;
+            std::vector<uint8_t> ck_scales;
+            std::vector<uint8_t> ck_av1;
+            uint32_t ck_W = 1024u, ck_H = 256u, ck_nframes = 0;
+            bool ck_compressed = false;
+            if (vcn_ck) {
+                const size_t total_rows = snap.cks.size() * (size_t)(snap.ck_bytes / kRowBytesI8);
+                ck_nframes = (uint32_t)((total_rows + ck_W - 1u) / ck_W);
+                std::vector<uint8_t> ck_y((size_t)ck_nframes * ck_H * ck_W, 128);
+                ck_scales.resize(total_rows * 4u);
+                size_t row_idx = 0;
+                for (const SaveSnapshot::Ck& c : snap.cks) {
+                    const uint8_t* base = static_cast<const uint8_t*>(c.data);
+                    const size_t n_rows = (size_t)(snap.ck_bytes / kRowBytesI8);
+                    for (size_t r = 0; r < n_rows; ++r, ++row_idx) {
+                        const uint8_t* src = base + r * kRowBytesI8;
+                        const size_t fr = row_idx / ck_W;
+                        const size_t col = row_idx % ck_W;
+                        uint8_t* frame = ck_y.data() + fr * ck_H * ck_W;
+                        for (uint32_t d = 0; d < 256u; ++d) {
+                            const int v = (int)(int8_t)src[d] + 128;
+                            frame[(size_t)d * ck_W + col] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                        }
+                        std::memcpy(ck_scales.data() + row_idx * 4u, src + 256u, 4u);
+                    }
+                }
+                ck_compressed = vcn_av1_encode_nv12(ck_y.data(), (int)ck_nframes, (int)ck_W, (int)ck_H, vcn_qp, &ck_av1);
+            }
+
+            static constexpr char kVcnMagic1[8] = { 'R','A','D','V','C','N','0','1' };
+            static constexpr char kVcnMagic2[8] = { 'R','A','D','V','C','N','0','2' };
+            o.raw(ck_compressed ? kVcnMagic2 : kVcnMagic1, 8);
+            const uint32_t id_len = (uint32_t)snap.id.size();
+            o.raw(&id_len, sizeof id_len);
+            o.raw(snap.id.data(), snap.id.size());
+            o.val((uint64_t)snap.ents.size());
+            o.val((uint64_t)snap.cks.size());
+            o.val((uint64_t)snap.rows.size());
+            o.val(W); o.val(H); o.val(n_frames); o.val(n_planes);
+            const uint64_t sc_len = scales.size();
+            const uint64_t av_len = av1_stream.size();
+            o.val(sc_len);
+            o.put(scales.data(), scales.size());
+            o.val(av_len);
+            o.put(av1_stream.data(), av1_stream.size());
+            if (ck_compressed) {
+                o.val(ck_W); o.val(ck_H); o.val(ck_nframes);
+                const uint64_t ck_sc_len = ck_scales.size();
+                const uint64_t ck_av_len = ck_av1.size();
+                o.val(ck_sc_len);
+                o.put(ck_scales.data(), ck_scales.size());
+                o.val(ck_av_len);
+                o.put(ck_av1.data(), ck_av1.size());
+            }
+            for (const SaveSnapshot::Ent& x : snap.ents) {
+                o.val(x.key);
+                o.val(x.age_ns);
+                o.val(x.depth);
+                o.val(x.n_children);
+                o.put(x.tokens.data(), (size_t)snap.block_size * sizeof(int32_t));
+            }
+            for (const SaveSnapshot::Ck& c : snap.cks) {
+                o.val(c.prefix);
+                o.val(c.session);
+                o.val(c.pos);
+                o.val(c.age_ns);
+                if (!ck_compressed) o.put(c.data, (size_t)snap.ck_bytes);
+            }
+            for (const SaveSnapshot::Row& r : snap.rows) {
+                o.val(r.id);
+                o.val(r.n_tokens);
+                o.val(r.first_age_ns);
+                o.val(r.last_age_ns);
+                o.val((uint32_t)r.label.size());
+                o.put(r.label.data(), r.label.size());
+                o.val((uint64_t)r.chain.size());
+                o.put(r.chain.data(), r.chain.size() * sizeof(BlockHash));
+            }
+            const uint64_t sum = o.sum;
+            o.raw(&sum, sizeof sum);
+            bool ok = o.ok && std::fflush(o.f) == 0 && ::fsync(::fileno(o.f)) == 0;
+            out->bytes = (int64_t)std::ftell(o.f);
+            ok = std::fclose(o.f) == 0 && ok;
+            if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+                RAD_WARN("prefix cache: writing %s failed: %s", path.c_str(), std::strerror(errno));
+                std::remove(tmp.c_str());
+                return RAD_E_IO;
+            }
+            const double raw_mib = (double)((size_t)n_ent * (size_t)snap.slot_bytes +
+                                            (ck_compressed ? snap.cks.size() * (size_t)snap.ck_bytes : 0)) / (1024.0 * 1024.0);
+            const double cmp_mib = (double)(sc_len + av_len +
+                                            (ck_compressed ? ck_scales.size() + ck_av1.size() : 0)) / (1024.0 * 1024.0);
+            const double enc_ms = (double)(rad_mono_ns() - t_vcn0) / 1e6;
+            RAD_INFO("prefix cache: VCN 5.0 AV1 (qp=%d, ck=%s) compressed %u slots + %zu ckpts: %.1f MiB -> %.1f MiB (%.2fx) in %.0f ms",
+                     vcn_qp, ck_compressed ? "on" : "off", n_ent, snap.cks.size(),
+                     raw_mib, cmp_mib, raw_mib / std::max(cmp_mib, 1e-6), enc_ms);
+            out->entries = (int64_t)snap.ents.size();
+            out->snapshots = (int64_t)snap.cks.size();
+            out->sessions = (int64_t)snap.rows.size();
+            return RAD_OK;
+        }
+        RAD_WARN("prefix cache: VCN 5.0 AV1 encode unavailable, falling back to uncompressed .radkv");
+    }
+
     const uint32_t id_len = (uint32_t)snap.id.size();
     o.raw(&id_len, sizeof id_len);
     o.raw(snap.id.data(), snap.id.size());
@@ -432,39 +582,99 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
     const int64_t slot_bytes = T.arena_.slot_bytes();
     const int64_t ck_bytes = slot_bytes_of(ck_store);
     const std::string want_id = file_id(identity, slot_bytes, ck_bytes, block_size_);
+    bool is_vcn = false;
+    bool is_vcn_ck = false;
     uint32_t id_len = 0;
     std::string id;
-    if (in.raw(&id_len, sizeof id_len) && id_len == want_id.size()) {
-        id.resize(id_len);
-        in.raw(id.data(), id_len);
+    char hdr8[8] = {};
+    if (in.raw(hdr8, 8)) {
+        if (std::memcmp(hdr8, "RADVCN01", 8) == 0 || std::memcmp(hdr8, "RADVCN02", 8) == 0) {
+            is_vcn = true;
+            is_vcn_ck = (hdr8[7] == '2');
+            if (in.raw(&id_len, sizeof id_len) && id_len == want_id.size()) {
+                id.resize(id_len);
+                in.raw(id.data(), id_len);
+            }
+        } else {
+            std::memcpy(&id_len, hdr8, 4);
+            if (id_len == want_id.size() && id_len >= 4) {
+                id.resize(id_len);
+                std::memcpy(id.data(), hdr8 + 4, 4);
+                in.raw(id.data() + 4, id_len - 4);
+            }
+        }
     }
     if (!in.ok || id != want_id) return cold("written by another model, build or KV layout");
     uint64_t n_ent = 0, n_ck = 0, n_rows = 0;
     if (!in.val(&n_ent) || !in.val(&n_ck) || !in.val(&n_rows)) return cold("short file");
     if (n_ck > 0 && (ck_bytes <= 0 || !ck_store || !kv_))
         return cold("file contains snapshots but no memory snapshot store is active");
-    const uint64_t ent_min = sizeof(BlockHash) + sizeof(uint64_t) + sizeof(int64_t) +
-                             sizeof(uint8_t) + (uint64_t)block_size_ * sizeof(int32_t) +
-                             (uint64_t)slot_bytes;
-    const uint64_t ck_min = sizeof(BlockHash) + sizeof(uint64_t) + sizeof(int64_t) +
-                            sizeof(uint64_t) + (uint64_t)ck_bytes;
-    const uint64_t row_min = sizeof(uint64_t) + sizeof(int64_t) + sizeof(uint64_t) +
-                             sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t);
-    if (in.rem < sizeof(uint64_t)) return cold("short file");
-    uint64_t avail = in.rem - sizeof(uint64_t);
-    if (n_ent > avail / ent_min) return cold("short file");
-    avail -= n_ent * ent_min;
-    if (n_ck > 0) {
-        if (n_ck > avail / ck_min) return cold("short file");
-        avail -= n_ck * ck_min;
+
+    std::vector<uint8_t> vcn_y;
+    std::vector<uint8_t> vcn_scales;
+    std::vector<uint8_t> vcn_ck_y;
+    std::vector<uint8_t> vcn_ck_scales;
+    uint32_t vcn_W = 0, vcn_H = 0, vcn_nframes = 0, vcn_nplanes = 0;
+    uint32_t ck_W = 0, ck_H = 0, ck_nframes = 0;
+    if (is_vcn) {
+        const uint64_t t_dec0 = rad_mono_ns();
+        uint64_t sc_len = 0, av_len = 0;
+        if (!in.val(&vcn_W) || !in.val(&vcn_H) || !in.val(&vcn_nframes) || !in.val(&vcn_nplanes) ||
+            !in.val(&sc_len) || sc_len > in.rem) return cold("corrupt VCN header");
+        vcn_scales.resize((size_t)sc_len);
+        if (!in.get(vcn_scales.data(), (size_t)sc_len)) return cold("short VCN scales");
+        if (!in.val(&av_len) || av_len > in.rem) return cold("corrupt VCN bitstream length");
+        std::vector<uint8_t> av_buf((size_t)av_len);
+        if (!in.get(av_buf.data(), (size_t)av_len)) return cold("short VCN bitstream");
+        if (!vcn_av1_decode_nv12(av_buf.data(), av_buf.size(), (int)vcn_nframes, (int)vcn_W,
+                                 (int)vcn_H, &vcn_y)) {
+            return cold("VCN AV1 decode failed");
+        }
+        uint64_t ck_sc_len = 0, ck_av_len = 0;
+        if (is_vcn_ck) {
+            if (!in.val(&ck_W) || !in.val(&ck_H) || !in.val(&ck_nframes) ||
+                !in.val(&ck_sc_len) || ck_sc_len > in.rem) return cold("corrupt VCN ckpt header");
+            vcn_ck_scales.resize((size_t)ck_sc_len);
+            if (!in.get(vcn_ck_scales.data(), (size_t)ck_sc_len)) return cold("short VCN ckpt scales");
+            if (!in.val(&ck_av_len) || ck_av_len > in.rem) return cold("corrupt VCN ckpt bitstream length");
+            std::vector<uint8_t> ck_av_buf((size_t)ck_av_len);
+            if (!in.get(ck_av_buf.data(), (size_t)ck_av_len)) return cold("short VCN ckpt bitstream");
+            if (!vcn_av1_decode_nv12(ck_av_buf.data(), ck_av_buf.size(), (int)ck_nframes, (int)ck_W,
+                                     (int)ck_H, &vcn_ck_y)) {
+                return cold("VCN AV1 ckpt decode failed");
+            }
+        }
+        RAD_INFO("prefix cache: VCN AV1 decoded %u+%u frames (%.1f MiB -> %.1f MiB) in %.0f ms",
+                 vcn_nframes, ck_nframes,
+                 (double)(sc_len + av_len + ck_sc_len + ck_av_len) / (1024.0 * 1024.0),
+                 (double)((size_t)n_ent * (size_t)slot_bytes + (is_vcn_ck ? (size_t)n_ck * (size_t)ck_bytes : 0)) / (1024.0 * 1024.0),
+                 (double)(rad_mono_ns() - t_dec0) / 1e6);
+    } else {
+        const uint64_t ent_min = sizeof(BlockHash) + sizeof(uint64_t) + sizeof(int64_t) +
+                                 sizeof(uint8_t) + (uint64_t)block_size_ * sizeof(int32_t) +
+                                 (uint64_t)slot_bytes;
+        const uint64_t ck_min = sizeof(BlockHash) + sizeof(uint64_t) + sizeof(int64_t) +
+                                sizeof(uint64_t) + (uint64_t)ck_bytes;
+        const uint64_t row_min = sizeof(uint64_t) + sizeof(int64_t) + sizeof(uint64_t) +
+                                 sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t);
+        if (in.rem < sizeof(uint64_t)) return cold("short file");
+        uint64_t avail = in.rem - sizeof(uint64_t);
+        if (n_ent > avail / ent_min) return cold("short file");
+        avail -= n_ent * ent_min;
+        if (n_ck > 0) {
+            if (n_ck > avail / ck_min) return cold("short file");
+            avail -= n_ck * ck_min;
+        }
+        if (n_rows > avail / row_min) return cold("short file");
     }
-    if (n_rows > avail / row_min) return cold("short file");
 
     const uint64_t now = rad_mono_ns();
     std::vector<char> skip((size_t)std::max(slot_bytes, ck_bytes));
     std::vector<int32_t> toks((size_t)block_size_);
     {
         std::lock_guard lk(T.mu_);
+        const uint32_t ppf = (vcn_nplanes % 2u == 0u) ? 2u : 1u;
+        const uint32_t n_chunks = ((uint32_t)n_ent + 63u) / 64u;
         for (uint64_t i = 0; i < n_ent && in.ok; ++i) {
             BlockHash h;
             uint64_t age = 0;
@@ -475,7 +685,29 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
             /* Most valuable first: once the arena is full the rest is read past. */
             const int32_t slot = in.ok && !map_.count(h) ? T.arena_.alloc() : -1;
             void* dst = slot >= 0 ? T.arena_.at(slot) : skip.data();
-            if (!in.get(dst, (size_t)slot_bytes)) {
+            if (is_vcn) {
+                if (slot >= 0) {
+                    uint8_t* out_slot = static_cast<uint8_t*>(dst);
+                    const uint32_t ch = (uint32_t)i / 64u;
+                    const uint32_t t_base = ((uint32_t)i % 64u) * 16u;
+                    for (uint32_t p = 0; p < vcn_nplanes; ++p) {
+                        const uint32_t grp = p / ppf;
+                        const uint32_t sub = p % ppf;
+                        const uint8_t* frame = vcn_y.data() + ((size_t)grp * n_chunks + ch) * vcn_H * vcn_W;
+                        uint8_t* pdst = out_slot + (size_t)p * 16u * 260u;
+                        const uint8_t* ssrc = vcn_scales.data() + ((size_t)i * vcn_nplanes + p) * 16u * 4u;
+                        for (uint32_t t = 0; t < 16u; ++t) {
+                            uint8_t* row = pdst + (size_t)t * 260u;
+                            const uint32_t col = t_base + t;
+                            for (uint32_t d = 0; d < 256u; ++d) {
+                                const int v = (int)frame[(size_t)(sub * 256u + d) * vcn_W + col] - 128;
+                                row[d] = (uint8_t)(int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+                            }
+                            std::memcpy(row + 256u, ssrc + (size_t)t * 4u, 4u);
+                        }
+                    }
+                }
+            } else if (!in.get(dst, (size_t)slot_bytes)) {
                 if (slot >= 0) T.arena_.free(slot);
                 break;
             }
@@ -511,7 +743,24 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
             in.ok = false;
             break;
         }
-        if (!in.get(dst, (size_t)ck_bytes)) {
+        if (is_vcn_ck) {
+            if (slot >= 0) {
+                uint8_t* base = static_cast<uint8_t*>(dst);
+                const size_t n_rows = (size_t)(ck_bytes / 260);
+                size_t row_idx = (size_t)i * n_rows;
+                for (size_t r = 0; r < n_rows; ++r, ++row_idx) {
+                    uint8_t* out_row = base + r * 260u;
+                    const size_t fr = row_idx / ck_W;
+                    const size_t col = row_idx % ck_W;
+                    const uint8_t* frame = vcn_ck_y.data() + fr * ck_H * ck_W;
+                    for (uint32_t d = 0; d < 256u; ++d) {
+                        const int v = (int)frame[(size_t)d * ck_W + col] - 128;
+                        out_row[d] = (uint8_t)(int8_t)(v < -127 ? -127 : (v > 127 ? 127 : v));
+                    }
+                    std::memcpy(out_row + 256u, vcn_ck_scales.data() + row_idx * 4u, 4u);
+                }
+            }
+        } else if (!in.get(dst, (size_t)ck_bytes)) {
             if (slot >= 0) kv_->free_checkpoint(slot);
             break;
         }
