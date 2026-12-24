@@ -83,7 +83,7 @@ int DirectFile::open(const char* path, int flags) {
     close();
 
     const bool want_write = (flags & RAD_DIO_WRITE) != 0;
-    const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
+    const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0 && !std::getenv("RADIANCE_SSD_PAGECACHE");
     /* O_RDWR whenever writing: a partial-block write reads the block first (see write_at). */
     int oflags = (want_write ? O_RDWR : O_RDONLY) | O_CLOEXEC;
     if (flags & RAD_DIO_CREATE)   oflags |= O_CREAT;
@@ -120,7 +120,7 @@ int DirectFile::open_named(const char* path, int flags) {
     close();
 
     const int base = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC;
-    const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
+    const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0 && !std::getenv("RADIANCE_SSD_PAGECACHE");
     fd_ = ::open(path, want_direct ? (base | O_DIRECT) : base, 0600);
     direct_ = want_direct && fd_ >= 0;
 

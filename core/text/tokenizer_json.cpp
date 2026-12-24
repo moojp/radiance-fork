@@ -1130,6 +1130,11 @@ const PreEntry k_pre[] = {
     { "qwen2", { kQwen2 }, true },
     { "stablelm2", { kQwen2 }, true },
     { "deepseek-r1-qwen", { kQwen2 }, true },
+    { "joyai-llm", {
+        "\\p{N}{1,3}",
+        "[一-龥぀-ゟ゠-ヿ]+",
+        "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\\r\\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+    }, true },
     { "hunyuan", { kQwen2 }, true },
     { "solar-open", { kQwen2 }, true },
     { "grok-2", { kQwen2 }, true },
