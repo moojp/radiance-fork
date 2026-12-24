@@ -873,7 +873,13 @@ inline int GateQuant::declare(RadBuilder* b, const Geom& g, rad_buf gate_up, con
                 return RAD_OK;
             }
         }
-        if (clipped && !bf16 && !rot && a.q8_fed && a.q8_rot && a.cg() == 128 && (n & 127) == 0 &&
+        static const bool allow_relu2_g256 = []() {
+            const char* e = std::getenv("RADIANCE_RELU2_G256");
+            return e && e[0] == '1';
+        }();
+        const bool g_ok = (a.cg() == 128 && (n & 127) == 0) ||
+                          (allow_relu2_g256 && a.cg() == 256 && (n & 255) == 0);
+        if (clipped && !bf16 && !rot && a.q8_fed && a.q8_rot && g_ok &&
             rad_op_declared(b, "relu2_clamped_had_quant_i8g")) {
             op = RAD_OP(b, "relu2_clamped_had_quant_i8g",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", n),

@@ -483,6 +483,107 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_kernel(
     if (CH::on) r4d_chain_done();
 }
 
+/* IQ8R (group=256) form: one wave32 per 256-column group (two independent 128-column FWHT halves
+ * sharing a single absmax scale). Zero LDS, flat grid-stride over (row, group_256). */
+template <bool FAST_EXACT_NO_Y, class CH>
+__global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_g256_kernel(
+    const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
+    uint16_t* __restrict__ y, long rows, NmFastDiv ng_div, long xld, long qld, long sld,
+    long yld, float limit, float inv, int round, int xvec, int yvec) {
+    if (CH::on) r4d_chain_wait_vec();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5;
+    constexpr long kGpb = kThreads / 32;
+    const long total_groups = rows * (long)ng_div.d;
+    const bool exact_inv = (inv != 0.0f);
+    for (long g0 = (long)blockIdx.x * kGpb + (long)wave;
+         g0 < total_groups; g0 += (long)gridDim.x * kGpb) {
+        long r, kb;
+        nm_divmod(g0, total_groups, ng_div, r, kb);
+        float xf[2][4];
+        bool any_pos = false;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const long c0 = (kb * 2 + h) * 128 + (long)lane * 4;
+            const uint16_t* xr = x + r * xld + c0;
+            if (xvec) {
+                const uint2 v2 = *reinterpret_cast<const uint2*>(xr);
+                xf[h][0] = bf16w_lo(v2.x); xf[h][1] = bf16w_hi(v2.x);
+                xf[h][2] = bf16w_lo(v2.y); xf[h][3] = bf16w_hi(v2.y);
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) xf[h][j] = bf(xr[j]);
+            }
+            any_pos = any_pos || !(xf[h][0] <= 0.0f) || !(xf[h][1] <= 0.0f) ||
+                      !(xf[h][2] <= 0.0f) || !(xf[h][3] <= 0.0f);
+        }
+        if (__builtin_amdgcn_ballot_w32(any_pos) == 0u) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const long c0 = (kb * 2 + h) * 128 + (long)lane * 4;
+                if constexpr (!FAST_EXACT_NO_Y) {
+                    if (y) {
+                        uint16_t* yr = y + r * yld + c0;
+                        if (yvec) *reinterpret_cast<uint2*>(yr) = make_uint2(0u, 0u);
+                        else {
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) yr[j] = 0u;
+                        }
+                    }
+                }
+                *reinterpret_cast<uint32_t*>(q + r * qld + c0) = 0u;
+            }
+            if (lane == 0) s[r * sld + kb] = 1.0f;
+            continue;
+        }
+        float v[2][4];
+        float m = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const long c0 = (kb * 2 + h) * 128 + (long)lane * 4;
+            if constexpr (FAST_EXACT_NO_Y) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    v[h][j] = bf16w_hi(bf16_hi_rne_nan(relu2c_t<true, false>(xf[h][j], limit, inv)));
+            } else {
+                uint32_t ho_p[2];
+#pragma unroll
+                for (int q2 = 0; q2 < 2; ++q2) {
+                    const uint32_t h0 = bf16_hi_rne_nan(relu2c_ex(xf[h][2 * q2], limit, inv, exact_inv, round));
+                    const uint32_t h1 = bf16_hi_rne_nan(relu2c_ex(xf[h][2 * q2 + 1], limit, inv, exact_inv, round));
+                    ho_p[q2] = bf16_pack_hi(h0, h1);
+                    v[h][2 * q2] = bf16w_hi(h0);
+                    v[h][2 * q2 + 1] = bf16w_hi(h1);
+                }
+                if (y) {
+                    uint16_t* yr = y + r * yld + c0;
+                    if (yvec) {
+                        *reinterpret_cast<uint2*>(yr) = make_uint2(ho_p[0], ho_p[1]);
+                    } else {
+                        yr[0] = (uint16_t)ho_p[0]; yr[1] = (uint16_t)(ho_p[0] >> 16);
+                        yr[2] = (uint16_t)ho_p[1]; yr[3] = (uint16_t)(ho_p[1] >> 16);
+                    }
+                }
+            }
+            r4d_fwht_wave<128>(v[h], (int)lane);
+            const float mh = fmaxf(fmaxf(fabsf(v[h][0]), fabsf(v[h][1])),
+                                   fmaxf(fabsf(v[h][2]), fabsf(v[h][3])));
+            m = fmaxf(m, mh);
+        }
+        m = nm_wave_max(m);
+        const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+        if (lane == 0) s[r * sld + kb] = sc;
+        const float isc = 1.0f / sc;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const long c0 = (kb * 2 + h) * 128 + (long)lane * 4;
+            *reinterpret_cast<uint32_t*>(q + r * qld + c0) =
+                q8_pack4<true>(v[h][0], v[h][1], v[h][2], v[h][3], isc);
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 /* ================================================================== wres_read_had_quant_i8g */
 /* One block (8 waves = 256 threads) per row. For n <= 4096 (NemoChonk's 3072 = 24 groups = 3
  * groups/wave), each lane caches its collapsed bf16 elements in registers so S is read exactly
@@ -1498,8 +1599,9 @@ extern "C" int r4d_rad_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream s
     const int round = r4d_geti_or(a, "round", 0) != 0;
     const long long group = r4d_geti_or(a, "group", 128);
     const long long n = r4d_geti_or(a, "n", q->rank ? q->shape[q->rank - 1] : 0);
-    if (group != 128 || n <= 0 || (n & 127)) return R4D_NO(RAD_E_SHAPE);
-    const long long ng = n / 128;
+    if ((group != 128 && group != 256) || n <= 0 || (n % group)) return R4D_NO(RAD_E_SHAPE);
+    const bool g256 = (group == 256);
+    const long long ng = n / group;
     long long rows = 0, qrows = 0, srows = 0, yrows = 0;
     const long long xld = r4d_rows_pitch(x, n, &rows);
     const long long qld = r4d_rows_pitch(q, n, &qrows);
@@ -1508,7 +1610,7 @@ extern "C" int r4d_rad_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream s
     if (xld < 0 || qld < 0 || sld < 0 || yld < 0) return R4D_NO(RAD_E_STRIDE);
     if (rows <= 0 || qrows < rows || srows < rows || (y && yrows < rows)) return R4D_NO(RAD_E_SHAPE);
     if ((qld & 3) || ((uintptr_t)q->data & 3u)) return R4D_NO(RAD_E_STRIDE);
-    const bool v8 = (xld & 7) == 0 && ((uintptr_t)x->data & 15u) == 0 &&
+    const bool v8 = !g256 && (xld & 7) == 0 && ((uintptr_t)x->data & 15u) == 0 &&
                     (qld & 7) == 0 && ((uintptr_t)q->data & 7u) == 0;
     const int xvec = ((xld & 3) == 0 && ((uintptr_t)x->data & 7u) == 0) ? 1 : 0;
     const int yvec = v8 ? (y && (yld & 7) == 0 && ((uintptr_t)y->data & 15u) == 0 ? 1 : 0)
@@ -1523,13 +1625,23 @@ extern "C" int r4d_rad_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream s
     const long blks = (total_groups + gpb - 1) / gpb;
     const bool chain = nm_chain_ok(a, blks);
     const unsigned grid = nm_grid_blks(blks, chain);
-    const bool fast_exact_no_y = v8 && !y && (inv != 0.0f) && !round;
+    const bool fast_exact_no_y = !y && (inv != 0.0f) && !round;
+    if (g256) {
+#define R4D_RCH256(FN, CH)                                                                         \
+    R4D_EMIT(stream, (relu2_clamped_had_quant_i8g_g256_kernel<FN, CH>), dim3(grid), dim3(kThreads),\
+             0, (const uint16_t*)x->data, (uint8_t*)q->data, (float*)s->data,                      \
+             y ? (uint16_t*)y->data : nullptr, (long)rows, ng_div, (long)xld,                      \
+             (long)qld, (long)sld, (long)yld, lf, inv, round, xvec, yvec)
+        if (fast_exact_no_y) return chain ? R4D_RCH256(true, r4dchain) : R4D_RCH256(true, R4dUnchained);
+        return chain ? R4D_RCH256(false, r4dchain) : R4D_RCH256(false, R4dUnchained);
+#undef R4D_RCH256
+    }
 #define R4D_RCH(V, FN, CH)                                                                         \
     R4D_EMIT(stream, (relu2_clamped_had_quant_i8g_kernel<V, FN, CH>), dim3(grid), dim3(kThreads),  \
              0, (const uint16_t*)x->data, (uint8_t*)q->data, (float*)s->data,                      \
              y ? (uint16_t*)y->data : nullptr, (long)rows, ng_div, (long)xld,                      \
              (long)qld, (long)sld, (long)yld, lf, inv, round, xvec, yvec)
-    if (fast_exact_no_y) return chain ? R4D_RCH(true, true, r4dchain) : R4D_RCH(true, true, R4dUnchained);
+    if (v8 && fast_exact_no_y) return chain ? R4D_RCH(true, true, r4dchain) : R4D_RCH(true, true, R4dUnchained);
     if (v8) return chain ? R4D_RCH(true, false, r4dchain) : R4D_RCH(true, false, R4dUnchained);
     return chain ? R4D_RCH(false, false, r4dchain) : R4D_RCH(false, false, R4dUnchained);
 #undef R4D_RCH

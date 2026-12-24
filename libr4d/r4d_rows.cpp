@@ -5506,6 +5506,12 @@ ROW_DEV_NOTUNE("relu2_clamped_had_quant_i8g", "relu2_clamped_had_quant_i8g", "qu
     "bf16 in, int8 codes + f32 scale per (row, 128 columns), optional unrotated bf16 out; matches relu2_clamped + had_quant_act_i8g",
     R4D_PRIO_ONLY, cHadQuantActFp8, r4d_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_relu2_clamped_had_quant_i8g),
 
+ROW_DEV_NOTUNE("relu2_clamped_had_quant_iq8r", "relu2_clamped_had_quant_i8g", "quant",
+    "relu2_clamped_had_quant_i8g at IQ8R's 256-column scale group (each 128-column half rotated independently, one int8 scale per pair)",
+    "n a multiple of 256 and group 256; one wave32 per 256-column group, zero LDS, flat grid-stride over (row, group_256)",
+    "bf16 in, int8 codes + f32 scale per (row, 256 columns), optional unrotated bf16 out; matches relu2_clamped + had_quant_act_i8g(group=256)",
+    R4D_PRIO_ONLY, cHadQuantActIq8r, r4d_rad_relu2_clamped_had_quant_i8g, nullptr, nullptr, nullptr, r4d_shape_relu2_clamped_had_quant_i8g),
+
 ROW_DEV_NOTUNE("wres_read_bf16", "wres_read", "norm",
     "NemoChonk's wide-residual read port: y = sum_k round(sigmoid(r_k)) s_k over the packed streams, f32 sum in stream order, one rounding",
     "any M and n, streams 1..8; the logits f32 or bf16, read by every thread; eight columns a thread at 16-byte pitches",
@@ -6925,6 +6931,7 @@ extern "C" int rad_kernel_chain(int i) {
         "hc_enter_bf16", "rope_table_f32",
         "add_bf16", "mul_bf16",
         "relu2_clamped_bf16", "relu2_clamped_quant_fp8_g32", "relu2_clamped_had_quant_i8g",
+        "relu2_clamped_had_quant_iq8r",
         "wres_read_bf16", "wres_read_had_quant_i8g", "wres_read_had_quant_i8g_dual",
         "wres_read_had_quant_iq8r", "wres_read_had_quant_iq8r_dual",
         "gdp_gate_norm_had_quant_i8g", "wres_write_bf16",
