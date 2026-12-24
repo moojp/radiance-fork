@@ -128,7 +128,8 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
                                                const int32_t* __restrict__ cnt, rad::XpPools pools,
                                                uint64_t ring, uint64_t rs, rad::XpRec* rec, int32_t* nrec,
                                                rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                               int sig, const float* __restrict__ bias) {
+                                               int sig, const float* __restrict__ bias, uint64_t bvh_base,
+                                               int32_t bvh_slot, const uint8_t* __restrict__ bvh_pol) {
     constexpr int NC = rad::kXpMaxRows * rad::kXpMaxK;
     __shared__ int      s_e[NC];
     __shared__ float    s_pr[NC];
@@ -145,7 +146,16 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
         for (int t = 0; t < nr; ++t) {
             const rad::XpRec& rc = rec[t];
             atomicAdd(&stats->copied, 1u);
-            if (rc.cnt && rc.place >= 0 && rc.cnt[rc.place] > 0) atomicAdd(&stats->routed, 1u);
+            const bool hit = rc.cnt && rc.place >= 0 && rc.cnt[rc.place] > 0;
+            if (hit) atomicAdd(&stats->routed, 1u);
+            const uint32_t sl = (uint32_t)(rc.pad >> 4) & 31u;
+            const uint32_t bn = (uint32_t)(rc.pad & 15u);
+            atomicAdd(&stats->slot_c[sl], 1u);
+            atomicAdd(&stats->bin_c[bn], 1u);
+            if (hit) {
+                atomicAdd(&stats->slot_r[sl], 1u);
+                atomicAdd(&stats->bin_r[bn], 1u);
+            }
         }
     }
 
@@ -157,8 +167,10 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
         for (uint32_t i = 0; i < 16; ++i) {
             const uint32_t e = lane + i * warpSize;
             v[i] = e < ne ? lg[(size_t)r * ne + e] : -INFINITY;
-            /* A sigmoid router selects by sigmoid + its correction bias (the bias for selection only). */
-            if (sig && e < ne) v[i] = 1.f / (1.f + __expf(-v[i])) + (bias ? bias[e] : 0.f);
+            /* A sigmoid router selects by sigmoid + its correction bias (sig==1); BCE predictor
+             * adds logit bias inside sigmoid (sig==2). */
+            if (sig == 1 && e < ne) v[i] = 1.f / (1.f + __expf(-v[i])) + (bias ? bias[e] : 0.f);
+            else if (sig == 2 && e < ne) v[i] = 1.f / (1.f + __expf(-(v[i] + (bias ? bias[e] : 0.f))));
             m = fmaxf(m, v[i]);
         }
         for (int o = warpSize / 2; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o));
@@ -182,7 +194,9 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
             }
             if (lane == 0) {
                 s_e[j * rows + r] = re;
-                s_pr[j * rows + r] = sig ? rv - (bias && re < (int)ne ? bias[re] : 0.f) : __expf(rv - m) / sum;
+                s_pr[j * rows + r] = (sig == 1) ? rv - (bias && re < (int)ne ? bias[re] : 0.f)
+                                   : (sig == 2) ? rv
+                                                : __expf(rv - m) / sum;
             }
 #pragma unroll
             for (int i = 0; i < 16; ++i)
@@ -235,6 +249,35 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
         if (rank < (uint32_t)rad::kXpSlots) { s_sel[rank] = (int)o; atomicAdd(&s_n, 1); }
     }
     __syncthreads();
+    if (tid == 0 && s_n > 0 && bvh_base != 0ull && bvh_slot >= 0 && bvh_pol != nullptr) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        typedef uint32_t u32x4  __attribute__((ext_vector_type(4)));
+        typedef uint32_t u32x10 __attribute__((ext_vector_type(10)));
+        typedef float    f32x3  __attribute__((ext_vector_type(3)));
+        const float f0 = fminf(fmaxf(s_sc[s_sel[0]], 0.f), 0.9995f);
+        const float f1 = (s_n >= 2) ? fminf(fmaxf(s_sc[s_sel[1]], 0.f), 0.9995f) : 0.f;
+        const float f2 = fminf(fmaxf(f0 - f1, 0.f), 0.9995f);
+        const uint64_t bvh_size = 1ull << 42;
+        const u32x4 bvh_srd = {
+            0u, (1u << (52 - 32)) | (1u << (63 - 32)),
+            static_cast<uint32_t>((bvh_size - 1u) & 0xFFFFFFFFu),
+            static_cast<uint32_t>((bvh_size - 1u) >> 32)
+                | (1u << (115 - 96)) | (1u << (117 - 96))
+                | (1u << (118 - 96)) | (1u << (119 - 96))
+                | (1u << (120 - 96)) | (1u << 31)
+        };
+        const f32x3 orig = { f0, f1, f2 };
+        const f32x3 dir  = { 1.0f, 1.0f, 1.0f };
+        f32x3 oo, od;
+        const uint32_t node_id = ((uint32_t)bvh_slot << 4) | 5u;
+        const u32x10 res = __builtin_amdgcn_image_bvh8_intersect_ray(
+            bvh_base, 1e-5f, (unsigned char)0xFFu, orig, dir, node_id, bvh_srd, &oo, &od);
+        const uint32_t leaf = (res[0] >> 4) & 7u;
+        const int max_c = (int)bvh_pol[leaf];
+        if (s_n > max_c) s_n = max_c;
+#endif
+    }
+    __syncthreads();
     const int n = s_n;
     for (int t = (int)tid; t < n * rad::kXpEnts; t += (int)blockDim.x) {
         const int j = t / rad::kXpEnts, q = t % rad::kXpEnts, o = s_sel[j], e = s_e[o], pi = s_pool[o];
@@ -249,6 +292,9 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
             __hip_atomic_store(&box->jobs[j].bytes, st, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             rec[j].cnt = cnt;
             rec[j].place = place ? place[e] : -1;
+            const int32_t sl = (bvh_slot >= 0 && bvh_slot < 32) ? bvh_slot : 31;
+            const int32_t bn = min(15, max(0, (int32_t)(s_sc[o] * 16.f)));
+            rec[j].pad = (sl << 4) | bn;
         }
         /* Only an entry that names the slot is redirected; another table's entry of the same weight
          * that names something else (its op not issued since a move, or ever) is left as it is. */
@@ -322,10 +368,12 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                  int sig, const float* bias, void* stream) {
+                                  int sig, const float* bias, uint64_t bvh_base, int32_t bvh_slot,
+                                  const uint8_t* bvh_pol, void* stream) {
     if (k == 0 || k > (uint32_t)rad::kXpMaxK || ne > (uint32_t)rad::kXpMaxNe) return -1;
     hipLaunchKernelGGL(xp_plan, dim3(1), dim3(256), 0, (hipStream_t)stream, logits, rows, ne, k, map, place,
-                       cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats, sig, bias);
+                       cnt, pools, ring, ring_stride, rec, nrec, box, seq, stats, sig, bias,
+                       bvh_base, bvh_slot, bvh_pol);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 

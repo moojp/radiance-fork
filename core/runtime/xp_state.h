@@ -78,6 +78,15 @@ struct XpState {
     std::deque<std::pair<void*, int64_t>> marks;   /* thread only: a mark and the list that polls it */
     int64_t                  lists = 0;            /* thread only: lists handed over */
     std::atomic<int64_t>     dropped{0};           /* requests the queue was too far behind for */
+
+    /* Optional calibrated W_pred + RDNA4 BVH8 DMA-gating policy (RADIANCE_XP_PRED_ST). */
+    uint16_t*                pred_w_buf = nullptr; /* device [n_pred][ne][dim] bf16 */
+    float*                   pred_b_buf = nullptr; /* optional device [n_pred][ne] f32 logit bias (BCE sig=2) */
+    uint8_t*                 bvh_nodes  = nullptr; /* device [n_pred][128] Gfx12BoxNode */
+    uint8_t*                 bvh_pol    = nullptr; /* device [n_pred][8] max copies {0,1,2} */
+    std::vector<int32_t>     pred_slot_of;         /* [n_layers] -> slot in [0, n_pred) or -1 */
+    int32_t                  pred_ne = 0, pred_dim = 0;
+    bool                     bvh_gate_on = false;
 };
 
 }  /* namespace rad */

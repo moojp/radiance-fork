@@ -1,6 +1,7 @@
 /* xprefetch.cpp -- the expert prefetch's host half: Ctx::xp_*. See xprefetch.h for what it does. */
 #include "ctx.h"
 #include "xp_state.h"
+#include "format/safetensors.h"
 #include "rad_internal.h"
 
 #include <algorithm>
@@ -18,7 +19,8 @@ extern "C" int rad_xp_logits_launch(const uint16_t*, const uint16_t*, float*, ui
 }
 extern "C" int rad_xp_plan_launch(const float*, uint32_t, uint32_t, uint32_t, void** const*, const int32_t*,
                                   const int32_t*, rad::XpPools, uint64_t, uint64_t, rad::XpRec*, int32_t*,
-                                  rad::XpBox*, uint32_t, rad::XpStats*, int, const float*, void*) {
+                                  rad::XpBox*, uint32_t, rad::XpStats*, int, const float*, uint64_t, int32_t,
+                                  const uint8_t*, void*) {
     return -1;
 }
 extern "C" int rad_xp_logits_f32_launch(const uint16_t*, const float*, float*, uint32_t, uint32_t, uint32_t, void*) {
@@ -127,7 +129,8 @@ void Ctx::xp_free(XpState& x) {
     if (x.stream) rad_stream_sync(x.stream);
     if (x.ring) rad_dev_free_uncached(x.ring);
     for (void* p : {(void*)x.rec, (void*)x.nrec, (void*)x.stats, (void*)x.logits, (void*)x.maps,
-                    (void*)x.places})
+                    (void*)x.places, (void*)x.pred_w_buf, (void*)x.pred_b_buf, (void*)x.bvh_nodes,
+                    (void*)x.bvh_pol})
         if (p) rad_dev_free(p, RAD_MEM_DEVICE);
     for (void* p : {(void*)x.box, (void*)x.done, (void*)x.stats_h})
         if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
@@ -193,6 +196,55 @@ void Ctx::xp_open(const uint64_t* lo, const uint64_t* hi, const uint64_t* stride
     std::memset((void*)x->box, 0, sizeof(XpBox) * kXpGroups);
     std::memset(x->done, 0, 4 * kXpGroups);
     x->layers.resize((size_t)nl);
+    x->pred_slot_of.assign((size_t)nl, -1);
+    if (const char* pst = std::getenv("RADIANCE_XP_PRED_ST"); pst && pst[0]) {
+        SafeTensorsFile st;
+        if (st.open(pst) >= 0) {
+            const StTensor* tl = st.find("pred.layer_ids");
+            const StTensor* tw = st.find("pred.w_bf16");
+            const StTensor* tb = st.find("pred.bias_f32");
+            const StTensor* tn = st.find("pred.bvh8_nodes");
+            const StTensor* tp = st.find("pred.bvh8_pol");
+            if (tl && tw && tn && tp && tw->shape.size() == 3 &&
+                tl->numel() == tw->shape[0] && tn->numel() == tw->shape[0] * 128 &&
+                tp->numel() == tw->shape[0] * 8) {
+                const int64_t np = tw->shape[0];
+                const int64_t ne = tw->shape[1];
+                const int64_t dm = tw->shape[2];
+                const int64_t wb = np * ne * dm * 2;
+                const int64_t bb = (tb && tb->numel() == np * ne) ? (np * ne * 4) : 0;
+                const int64_t nb = np * 128;
+                const int64_t pb = np * 8;
+                x->pred_w_buf = (uint16_t*)rad_dev_alloc(wb, RAD_MEM_DEVICE);
+                if (bb > 0) x->pred_b_buf = (float*)rad_dev_alloc(bb, RAD_MEM_DEVICE);
+                x->bvh_nodes  = (uint8_t*)rad_dev_alloc(nb, RAD_MEM_DEVICE);
+                x->bvh_pol    = (uint8_t*)rad_dev_alloc(pb, RAD_MEM_DEVICE);
+                if (x->pred_w_buf && (bb == 0 || x->pred_b_buf) && x->bvh_nodes && x->bvh_pol &&
+                    rad_memcpy_async(x->pred_w_buf, tw->data, wb, stream_) >= 0 &&
+                    (bb == 0 || rad_memcpy_async(x->pred_b_buf, tb->data, bb, stream_) >= 0) &&
+                    rad_memcpy_async(x->bvh_nodes, tn->data, nb, stream_) >= 0 &&
+                    rad_memcpy_async(x->bvh_pol, tp->data, pb, stream_) >= 0 &&
+                    rad_stream_sync(stream_) >= 0) {
+                    const int32_t* lids = (const int32_t*)tl->data;
+                    for (int64_t i = 0; i < np; ++i)
+                        if (lids[i] >= 0 && lids[i] < nl) x->pred_slot_of[(size_t)lids[i]] = (int32_t)i;
+                    x->pred_ne = (int32_t)ne;
+                    x->pred_dim = (int32_t)dm;
+                    const char* bg = std::getenv("RADIANCE_XP_BVH8_GATE");
+                    x->bvh_gate_on = !(bg && std::strcmp(bg, "0") == 0);
+                    RAD_INFO("rank %d: expert prefetch loaded %lld calibrated W_pred layers (%s, bias=%s) + BVH8 gate=%s from %s",
+                             rank_, (long long)np, humanb(wb).c_str(), x->pred_b_buf ? "bce-sig" : "none",
+                             x->bvh_gate_on ? "on" : "off", pst);
+                } else {
+                    RAD_WARN("rank %d: expert prefetch failed uploading %s", rank_, pst);
+                }
+            } else {
+                RAD_WARN("rank %d: expert prefetch SafeTensors %s has unexpected tensor layout", rank_, pst);
+            }
+        } else {
+            RAD_WARN("rank %d: expert prefetch could not open %s", rank_, pst);
+        }
+    }
     XpState* xs = x.get();
     x->thr = std::thread([this, xs] { xp_serve(*xs); });
     RAD_INFO("rank %d: expert prefetch on: %d copies a routed layer by DMA, ring %s", rank_, kXpSlots,
@@ -253,11 +305,31 @@ void Ctx::xp_close() {
     }
     /* Summary: copies planned, and how many restored copies the step routed. */
     if (x.stream && rad_memcpy_async(x.stats_h, x.stats, sizeof(XpStats), x.stream) >= 0 &&
-        rad_stream_sync(x.stream) >= 0 && x.stats_h->planned)
+        rad_stream_sync(x.stream) >= 0 && x.stats_h->planned) {
         RAD_INFO("rank %d: expert prefetch: %u copies planned, %u of %u looked back on routed (%.1f%%), %lld "
                  "requests dropped behind a slow queue, %lld rests", rank_, x.stats_h->planned, x.stats_h->routed,
                  x.stats_h->copied, x.stats_h->copied ? 100.0 * x.stats_h->routed / x.stats_h->copied : 0.0,
                  (long long)x.dropped.load(), (long long)x.rests);
+        if (const char* sl = std::getenv("RADIANCE_XP_STATS_LOG"); sl && sl[0] == '1') {
+            std::string s_lay, s_bin;
+            for (int i = 0; i < 32; ++i) {
+                if (x.stats_h->slot_c[i] == 0) continue;
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), " s%d:%u/%u(%.0f%%)", i, x.stats_h->slot_r[i],
+                              x.stats_h->slot_c[i], 100.0 * x.stats_h->slot_r[i] / x.stats_h->slot_c[i]);
+                s_lay += buf;
+            }
+            for (int i = 0; i < 16; ++i) {
+                if (x.stats_h->bin_c[i] == 0) continue;
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), " b%d:%u/%u(%.0f%%)", i, x.stats_h->bin_r[i],
+                              x.stats_h->bin_c[i], 100.0 * x.stats_h->bin_r[i] / x.stats_h->bin_c[i]);
+                s_bin += buf;
+            }
+            RAD_INFO("rank %d: xp_slots:%s", rank_, s_lay.c_str());
+            RAD_INFO("rank %d: xp_bins(0..15):%s", rank_, s_bin.c_str());
+        }
+    }
     xp_free(x);
     xp_.reset();
 }
@@ -444,11 +516,22 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     const void* w = weight_ptr(nx.router);
     const char* hb = (const char*)buf_ptr(h);
     if (!w || !hb) return RAD_OK;
+    const int32_t pslot = (layer < (int)x.pred_slot_of.size()) ? x.pred_slot_of[(size_t)layer] : -1;
+    static const int xp_max_slot = [] {
+        const char* e = std::getenv("RADIANCE_XP_MAX_SLOT");
+        return (e && e[0]) ? std::atoi(e) : 0;
+    }();
+    static const bool xp_same_stream = [] {
+        const char* e = std::getenv("RADIANCE_XP_SAME_STREAM");
+        return e && e[0] == '1';
+    }();
+    if (xp_max_slot > 0 && pslot >= xp_max_slot) return RAD_OK;
     const RadStream cs = cur_stream();
+    const RadStream xs = xp_same_stream ? cs : x.stream;
     /* A new pass waits for the prefetch stream's work from the last pass, so that stream is never a
      * pass behind: the records and mailboxes a request reuses are three layers old. */
     if (layer <= x.last_layer) {
-        if (x.tail_live) {
+        if (!xp_same_stream && x.tail_live) {
             RAD_TRY(rad_event_record(x.tail, x.stream));
             RAD_TRY(rad_event_wait(cs, x.tail));
             x.tail_live = false;
@@ -458,13 +541,16 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     x.last_layer = layer;
     if (x.passes < x.rest_until) return RAD_OK;
     /* The router input is read in place, riding behind the next compute dispatch (the router, which
-     * reads it) rather than via a barrier packet between two kernels. */
-    void* rt = nullptr;
-    if (rad_ride(cs, &rt) == RAD_OK) {
-        RAD_TRY(rad_ride_wait(x.stream, rt));
-    } else {
-        RAD_TRY(rad_event_record(x.sync, cs));
-        RAD_TRY(rad_event_wait(x.stream, x.sync));
+     * reads it) rather than via a barrier packet between two kernels. When running on cur_stream()
+     * (RADIANCE_XP_SAME_STREAM=1), ordering is already guaranteed with zero cross-queue barrier. */
+    if (!xp_same_stream) {
+        void* rt = nullptr;
+        if (rad_ride(cs, &rt) == RAD_OK) {
+            RAD_TRY(rad_ride_wait(x.stream, rt));
+        } else {
+            RAD_TRY(rad_event_record(x.sync, cs));
+            RAD_TRY(rad_event_wait(x.stream, x.sync));
+        }
     }
     /* An earlier request still waiting for its mark is sent now, unmarked. */
     if (x.pend.valid) {
@@ -490,15 +576,28 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
                              ? route_dev_ + (int64_t)layer * route_n_expert_ : nullptr;
     const uint64_t ring = (uint64_t)(uintptr_t)(x.ring + (size_t)g * kXpSlots * x.slot);
     const float* bias = nx.score_bias ? (const float*)weight_ptr(nx.score_bias) : nullptr;
-    if ((nx.router_f32 ? rad_xp_logits_f32_launch(hg, (const float*)w, lg, (uint32_t)rows, (uint32_t)n_embd,
-                                                  (uint32_t)nx.n_expert, (void*)x.stream)
-                       : rad_xp_logits_launch(hg, (const uint16_t*)w, lg, (uint32_t)rows, (uint32_t)n_embd,
-                                              (uint32_t)nx.n_expert, (void*)x.stream)) ||
+    const bool use_pred = pslot >= 0 && nx.n_expert == x.pred_ne && n_embd == x.pred_dim && x.pred_w_buf;
+    const uint16_t* pw = use_pred ? (x.pred_w_buf + (size_t)pslot * (size_t)nx.n_expert * (size_t)n_embd) : nullptr;
+    const uint64_t bvh_base = (use_pred && x.bvh_gate_on && x.bvh_nodes)
+                                  ? ((uint64_t)(uintptr_t)x.bvh_nodes >> 3) : 0ull;
+    const uint8_t* bvh_pol = (use_pred && x.bvh_gate_on && x.bvh_pol) ? (x.bvh_pol + (size_t)pslot * 8) : nullptr;
+    const bool use_pred_bias = use_pred && x.pred_b_buf != nullptr;
+    const float* pbias = use_pred_bias ? (x.pred_b_buf + (size_t)pslot * (size_t)nx.n_expert) : nullptr;
+    if ((use_pred ? rad_xp_logits_launch(hg, pw, lg, (uint32_t)rows, (uint32_t)n_embd,
+                                         (uint32_t)nx.n_expert, (void*)xs)
+                  : (nx.router_f32 ? rad_xp_logits_f32_launch(hg, (const float*)w, lg, (uint32_t)rows,
+                                                              (uint32_t)n_embd, (uint32_t)nx.n_expert,
+                                                              (void*)xs)
+                                   : rad_xp_logits_launch(hg, (const uint16_t*)w, lg, (uint32_t)rows,
+                                                          (uint32_t)n_embd, (uint32_t)nx.n_expert,
+                                                          (void*)xs))) ||
         rad_xp_plan_launch(lg, (uint32_t)rows, (uint32_t)nx.n_expert, (uint32_t)nx.top_k, (void** const*)L.map,
                            L.place, cnt, x.pools, ring, x.slot, x.rec + (size_t)g * kXpSlots, x.nrec + g,
-                           (XpBox*)rad_dev_device_ptr(x.box + g), seq, x.stats, nx.sigmoid, bias, (void*)x.stream))
+                           (XpBox*)rad_dev_device_ptr(x.box + g), seq, x.stats,
+                           use_pred ? (use_pred_bias ? 2 : 0) : nx.sigmoid,
+                           use_pred ? pbias : bias, bvh_base, pslot, bvh_pol, (void*)xs))
         return RAD_E_DEVICE;
-    x.tail_live = true;
+    if (!xp_same_stream) x.tail_live = true;
     if (++x.calls % kXpWindow == 0) xp_judge(x);
     x.pend.g = g;
     x.pend.seq = seq;

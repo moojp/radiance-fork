@@ -69,6 +69,8 @@ struct XpPools {
 /* Restored records: [0] units copied, [1] of them the step routed; [2] units planned. */
 struct XpStats {
     unsigned int copied, routed, planned, pad;
+    unsigned int slot_c[32], slot_r[32];
+    unsigned int bin_c[16], bin_r[16];
 };
 
 /* Device bytes the prefetch takes for `layers` routed layers with largest expert unit `unit` bytes:
@@ -143,7 +145,8 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   void** const* map, const int32_t* place, const int32_t* cnt,
                                   rad::XpPools pools, uint64_t ring, uint64_t ring_stride, rad::XpRec* rec,
                                   int32_t* nrec, rad::XpBox* box, uint32_t seq, rad::XpStats* stats,
-                                  int sig, const float* bias, void* stream);
+                                  int sig, const float* bias, uint64_t bvh_base, int32_t bvh_slot,
+                                  const uint8_t* bvh_pol, void* stream);
 extern "C" int rad_xp_logits_f32_launch(const uint16_t* h, const float* w, float* logits, uint32_t rows,
                                         uint32_t n_embd, uint32_t ne, void* stream);
 extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
