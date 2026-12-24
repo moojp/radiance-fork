@@ -16,6 +16,22 @@ constexpr int32_t kBlock = 64;
 
 int HeatEngine::init(const Plan& plan, const HeatParams& params) {
     params_ = params;
+    if (const char* e = std::getenv("RADIANCE_HEAT_MOVES"); e && e[0]) {
+        const int v = std::atoi(e);
+        if (v > 0 && v <= 256) params_.moves_per_step = v;
+    }
+    if (const char* e = std::getenv("RADIANCE_HEAT_DECAY"); e && e[0]) {
+        const float v = std::strtof(e, nullptr);
+        if (v > 0.5f && v < 1.0f) params_.decay = v;
+    }
+    if (const char* e = std::getenv("RADIANCE_HEAT_HYSTERESIS"); e && e[0]) {
+        const float v = std::strtof(e, nullptr);
+        if (v >= 1.0f && v <= 10.0f) params_.hysteresis = v;
+    }
+    if (const char* e = std::getenv("RADIANCE_HEAT_MIN_GAIN"); e && e[0]) {
+        const float v = std::strtof(e, nullptr);
+        if (v >= 0.0f && v <= 100.0f) params_.min_gain = v;
+    }
     stats_ = HeatCounters{};
 
     const size_t n = plan.units.size();
