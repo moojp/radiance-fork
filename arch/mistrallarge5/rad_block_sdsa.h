@@ -122,7 +122,7 @@ struct Sdsa {
         rad_buf scores = 0;  /* [score_rows, score_cols] f32 */
         rad_buf slots = 0;   /* [T, 2048]  selected core-cache slots, -1 padded */
         rad_buf length = 0;  /* [T] */
-        rad_buf slots_part = 0, length_part = 0;  /* TP4 row-sharded select staging (opt-in) */
+        rad_buf slots_part = 0, length_part = 0;  /* TP4 row-sharded select staging */
         rad_buf cu_step = 0, cu_part = 0;   /* the sliced scoring's shifted cu_seqlens */
         ActQ    attn{};      /* [T, local_q] attention output */
     };
@@ -149,7 +149,7 @@ struct Sdsa {
     static bool dsa_row_shard_enabled() {
         static const bool on = []() {
             const char* e = std::getenv("RADIANCE_DSA_ROW_SHARD");
-            return e && e[0] == '1';
+            return !(e && e[0] == '0');
         }();
         return on;
     }
