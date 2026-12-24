@@ -1,9 +1,11 @@
-/* r4d_bvh8_sparse_nope.h -- RDNA 4 BVH8 + Exact Quest Upper-Bound Sparse Page Selector
+/* r4d_bvh8_sparse_nope.h -- Exact Quest [k_min, k_max] Upper-Bound Sparse Page Selector
  * for NoPE Full-Attention layers (Muse Glimmer 1.5: head_dim=128, gqa=16, block_size=16, i8 KV).
  *
  * Env-gated (default OFF):
- *   RADIANCE_BVH8_SPARSE_TOPK=N   (e.g. 256 or 512 distant blocks to keep; 0 = disabled)
- *   RADIANCE_BVH8_RT_PRUNE=1      (enable RDNA4 __builtin_amdgcn_image_bvh8_intersect_ray coarse gate)
+ *   RADIANCE_BVH8_SPARSE_TOPK=N    (e.g. 256 or 512 distant blocks to keep; 0 = disabled)
+ *   RADIANCE_BVH8_SPARSE_MASK=HEX  (13-bit mask over NoPE layers; default 0x1fff)
+ *   RADIANCE_BVH8_SPARSE_MIN_CTX=N (minimum context length before pruning; 0 = always)
+ *   RADIANCE_BVH8_SPARSE_NQ=N      (sampled query rows for verify pass; default 2)
  */
 #pragma once
 
@@ -36,19 +38,12 @@ __device__ __forceinline__ float f16_bits_to_f32(uint16_t u) {
     return __half2float(v.h);
 }
 
-/* Pack 8 child 3D AABBs (normalized [0, 1]^3) into a 128B RDNA4 Gfx12BoxNode. */
-struct alignas(128) Gfx12BoxNode {
-    uint32_t w[32];
-};
-
 struct LayerState {
     int       layer_ord  = -1;      /* 0..12 in NoPE forward order */
     int       max_blocks = 0;
     int8_t*   d_kmin     = nullptr; /* [max_blocks, 2, 128] */
     int8_t*   d_kmax     = nullptr; /* [max_blocks, 2, 128] */
     float*    d_kscale   = nullptr; /* [max_blocks, 2] */
-    uint8_t*  d_bvh8     = nullptr; /* [max_blocks / 8, 128] Gfx12BoxNode */
-    float*    d_blk_p3   = nullptr; /* [max_blocks, 6] (min_x,max_x,min_y,max_y,min_z,max_z) */
     int32_t*  d_built    = nullptr; /* [2]: [0]=n_full_built, [1]=bt0_sig */
     float*    d_scores   = nullptr; /* [32, max_blocks] */
     int32_t*  d_bt       = nullptr; /* [max_blocks] */
@@ -94,14 +89,6 @@ static inline int sparse_nq_env() {
     return v;
 }
 
-static inline int rt_prune_env() {
-    static const int v = [] {
-        const char* e = std::getenv("RADIANCE_BVH8_RT_PRUNE");
-        return (e && e[0] == '1') ? 1 : 0;
-    }();
-    return v;
-}
-
 static inline LayerState* get_layer_state(const void* kv_ptr, int need_blocks) {
     static std::mutex mu;
     static std::unordered_map<const void*, LayerState*> states;
@@ -113,24 +100,19 @@ static inline LayerState* get_layer_state(const void* kv_ptr, int need_blocks) {
     while (cap < need_blocks) cap *= 2;
     LayerState* st = (it != states.end()) ? it->second : new LayerState();
     if (st->layer_ord < 0) st->layer_ord = (int)states.size();
-    if (st->d_kmin)   hipFree(st->d_kmin);
-    if (st->d_kmax)   hipFree(st->d_kmax);
-    if (st->d_kscale) hipFree(st->d_kscale);
-    if (st->d_bvh8)   hipFree(st->d_bvh8);
-    if (st->d_blk_p3) hipFree(st->d_blk_p3);
-    if (st->d_built)  hipFree(st->d_built);
-    if (st->d_scores) hipFree(st->d_scores);
+    if (st->d_kmin)   (void)hipFree(st->d_kmin);
+    if (st->d_kmax)   (void)hipFree(st->d_kmax);
+    if (st->d_kscale) (void)hipFree(st->d_kscale);
+    if (st->d_built)  (void)hipFree(st->d_built);
+    if (st->d_scores) (void)hipFree(st->d_scores);
     if (st->d_bt)     (void)hipFree(st->d_bt);
     if (st->d_su)     (void)hipFree(st->d_su);
     if (st->d_mask)   (void)hipFree(st->d_mask);
 
     st->max_blocks = cap;
-    const int n_nodes = (cap + 7) / 8;
     if (hipMalloc(&st->d_kmin,   (size_t)cap * kKvHeads * kHeadDim) != hipSuccess ||
         hipMalloc(&st->d_kmax,   (size_t)cap * kKvHeads * kHeadDim) != hipSuccess ||
         hipMalloc(&st->d_kscale, (size_t)cap * kKvHeads * sizeof(float)) != hipSuccess ||
-        hipMalloc(&st->d_bvh8,   (size_t)n_nodes * 128) != hipSuccess ||
-        hipMalloc(&st->d_blk_p3, (size_t)cap * 6 * sizeof(float)) != hipSuccess ||
         hipMalloc(&st->d_built,  2 * sizeof(int32_t)) != hipSuccess ||
         hipMalloc(&st->d_scores, (size_t)kQHeads * (size_t)cap * sizeof(float)) != hipSuccess ||
         hipMalloc(&st->d_bt,     (size_t)cap * sizeof(int32_t)) != hipSuccess ||
@@ -139,14 +121,13 @@ static inline LayerState* get_layer_state(const void* kv_ptr, int need_blocks) {
         return nullptr;
     }
     (void)hipMemset(st->d_built, 0, 2 * sizeof(int32_t));
-    (void)hipMemset(st->d_bvh8, 0, (size_t)n_nodes * 128);
     (void)hipMemset(st->d_mask, 0, (size_t)cap);
     states[kv_ptr] = st;
     return st;
 }
 
 /* Kernel 1: Incrementally summarize newly completed 16-token KV blocks into [k_min, k_max]
- * (sound floor/ceil int8 quantization) and 3-axis coarse AABB for BVH8. */
+ * (sound floor/ceil int8 quantization). */
 __global__ __launch_bounds__(128) void bvh8_nope_update_k(
     const uint8_t* __restrict__ kv,
     const int32_t* __restrict__ bt,
@@ -156,7 +137,6 @@ __global__ __launch_bounds__(128) void bvh8_nope_update_k(
     int8_t*  __restrict__ d_kmin,
     int8_t*  __restrict__ d_kmax,
     float*   __restrict__ d_kscale,
-    float*   __restrict__ d_blk_p3,
     int32_t* __restrict__ d_built,
     int max_blocks)
 {
@@ -169,13 +149,10 @@ __global__ __launch_bounds__(128) void bvh8_nope_update_k(
 
     const int d = threadIdx.x; /* 0..127 */
     __shared__ float s_abs[128];
-    __shared__ float s_p3[6];
 
     for (int b = prev + (int)blockIdx.x; b < n_full; b += (int)gridDim.x) {
         const int phys = bt[b];
         const uint8_t* blk_ptr = kv + (size_t)phys * (size_t)kv_block_stride;
-        float p_lo[3] = { 1e9f, 1e9f, 1e9f };
-        float p_hi[3] = { -1e9f, -1e9f, -1e9f };
 
         for (int kvh = 0; kvh < kKvHeads; ++kvh) {
             const uint8_t* h_ptr = blk_ptr + (size_t)kvh * (size_t)kv_head_stride;
@@ -204,20 +181,8 @@ __global__ __launch_bounds__(128) void bvh8_nope_update_k(
             d_kmin[idx] = (int8_t)qmin;
             d_kmax[idx] = (int8_t)qmax;
             if (d == 0) d_kscale[(size_t)b * kKvHeads + (size_t)kvh] = sc;
-
-            /* Accumulate 3-axis coarse energy box (dims 0..42, 43..85, 86..127) */
-            const int ax = (d < 43) ? 0 : ((d < 86) ? 1 : 2);
-            p_lo[ax] = fminf(p_lo[ax], fmin);
-            p_hi[ax] = fmaxf(p_hi[ax], fmax);
             __syncthreads();
         }
-        /* Reduce 3-axis box across threads */
-        if (d < 6) s_p3[d] = (d < 3) ? 1e9f : -1e9f;
-        __syncthreads();
-        const int ax = (d < 43) ? 0 : ((d < 86) ? 1 : 2);
-        /* Simple atomic min/max not needed: store coarse per-block summary via warp/lds */
-        (void)ax; (void)p_lo; (void)p_hi;
-        if (d < 6) d_blk_p3[(size_t)b * 6 + d] = s_p3[d];
     }
 }
 

@@ -360,7 +360,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                                    dim3(64), dim3(128), 0,
                                    (const uint8_t*)a->kv, a->block_table, a->seqused_k,
                                    a->kv_block_stride, a->kv_head_stride,
-                                   st->d_kmin, st->d_kmax, st->d_kscale, st->d_blk_p3,
+                                   st->d_kmin, st->d_kmax, st->d_kscale,
                                    st->d_built, st->max_blocks);
                     (void)R4D_EMIT(stream, r4d_bvh8_nope::bvh8_nope_commit_built_k,
                                    dim3(1), dim3(1), 0,
