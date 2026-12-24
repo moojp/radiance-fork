@@ -640,6 +640,48 @@ int ref_sample_logit_bias(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ sample_logit_bias_table */
+int ref_sample_logit_bias_table(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor* lg = &a->t[0];
+    const RadTensor* modes = &a->t[1];
+    const RadTensor* table = &a->t[2];
+    if ((lg->dtype != RAD_F32 && lg->dtype != RAD_BF16 && lg->dtype != RAD_F16) ||
+        modes->dtype != RAD_I32 || table->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    const int64_t n_vocab = p_int(a, "n_vocab", 0);
+    if (n_vocab <= 0) return RAD_E_SHAPE;
+    int64_t M = 0;
+    if (lg->rank == 2) {
+        if (lg->shape[1] != n_vocab) return RAD_E_SHAPE;
+        M = lg->shape[0];
+    } else if (lg->rank == 1) {
+        if (lg->shape[0] % n_vocab != 0) return RAD_E_SHAPE;
+        M = lg->shape[0] / n_vocab;
+    } else {
+        return RAD_E_SHAPE;
+    }
+    if (M <= 0 || numel(modes) < M || numel(table) < 3 * n_vocab) return RAD_E_SHAPE;
+
+    const int32_t* mp = static_cast<const int32_t*>(modes->data);
+    const float* tp = static_cast<const float*>(table->data);
+    const int64_t ls = laststride(lg);
+    for (int64_t m = 0; m < M; ++m) {
+        const int32_t mode = mp[m];
+        if (mode < 1 || mode > 3) continue;
+        const float* row_bias = tp + (int64_t)(mode - 1) * n_vocab;
+        const int64_t base = rowoff(lg, m, n_vocab);
+        for (int64_t c = 0; c < n_vocab; ++c) {
+            const float b = row_bias[c];
+            if (b == 0.0f || !std::isfinite(b)) continue;
+            const int64_t idx = base + c * ls;
+            const double v = ldt(lg, idx);
+            if (std::isfinite(v)) stt(lg, idx, v + (double)b);
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ sample_pick */
 int ref_sample_pick(const RadArgs* a, RadStream) {
     CandCtx C;

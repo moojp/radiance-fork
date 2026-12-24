@@ -101,6 +101,15 @@ struct Engine::Rank {
     float*    te_boosts_stage[2] = {};
     int       te_stage_wr = 0;
     int64_t   te_rows_cap = 0;
+    /* Native ja_script_guard 3-tier full-vocab logit bias (op `sample_logit_bias_table`):
+     * declared when RADIANCE_JA_GUARD_FILE is loaded. Table is uploaded lazily once per rank. */
+    rad_op    op_ja_guard_bias = 0;
+    rad_buf   buf_jg_modes = 0;
+    rad_buf   buf_jg_table = 0;
+    int32_t*  jg_modes_stage[2] = {};
+    int       jg_stage_wr = 0;
+    int64_t   jg_rows_cap = 0;
+    bool      jg_table_uploaded = false;
     /* Dynamic HeatEngine-synced router prior (RADIANCE_DS41_ROUTE_PRIOR): tracks VRAM/Host
      * promotions & demotions and asynchronously refreshes GPU router correction vectors. */
     struct RoutePriorLayer {

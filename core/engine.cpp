@@ -29,6 +29,7 @@
 #include "server/server.h"
 #include "server/sink.h"
 #include "server/liveview.h"
+#include "text/ja_guard.h"
 #include "text/tokenizer.h"
 #include "util/stallwatch.h"
 
@@ -1243,6 +1244,7 @@ Engine::~Engine() {
         for (int k = 0; k < 2; ++k) {
             if (r->te_cols_stage[k])   rad_dev_free(r->te_cols_stage[k], RAD_MEM_HOST_PINNED);
             if (r->te_boosts_stage[k]) rad_dev_free(r->te_boosts_stage[k], RAD_MEM_HOST_PINNED);
+            if (r->jg_modes_stage[k])  rad_dev_free(r->jg_modes_stage[k], RAD_MEM_HOST_PINNED);
             if (r->route_prior.stage[k]) rad_dev_free(r->route_prior.stage[k], RAD_MEM_HOST_PINNED);
         }
         if (r->route_prior.enabled) {
@@ -1399,28 +1401,56 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     tok = rad_decl_buffer(b, "sampler.tokens", &d);
     if (!tok) return RAD_E_STATE;
 
-    if (!cvec_.has_think_exit() && cfg_.control_vector_slots <= 0) return RAD_OK;
-
-    /* CAST think_exit single-token logit bias (op `sample_logit_bias`): declared beside the
-     * sampler when think-exit steering or slotted control vectors are active. */
-    rad_op  scratch_te_op = 0;
-    rad_buf scratch_te_cols = 0, scratch_te_boosts = 0;
-    rad_op&  te_op     = sizing ? scratch_te_op     : r.op_think_exit_bias;
-    rad_buf& te_cols   = sizing ? scratch_te_cols   : r.buf_te_cols;
-    rad_buf& te_boosts = sizing ? scratch_te_boosts : r.buf_te_boosts;
     const int64_t te_rows = d.shape[0];
-    RadParam tep[2] = {
-        RadParam{ "M", RAD_P_RANGE, 1, te_rows, nullptr },
-        RadParam{ "n_vocab", RAD_P_INT, (long long)sc.n_vocab_local, 0, nullptr },
-    };
-    te_op = rad_decl_op(b, "sample_logit_bias", tep, 2, nullptr, 0);
-    RadBufDecl tdb{};
-    tdb.dtype = RAD_I32; tdb.rank = 1; tdb.shape[0] = te_rows; tdb.kind = RAD_BUF_PERSIST;
-    te_cols = rad_decl_buffer(b, "cast.think_exit_cols", &tdb);
-    tdb.dtype = RAD_F32;
-    te_boosts = rad_decl_buffer(b, "cast.think_exit_boosts", &tdb);
-    if (!sizing) r.te_rows_cap = te_rows;
-    return (te_cols && te_boosts) ? RAD_OK : RAD_E_STATE;
+    if (cvec_.has_think_exit() || cfg_.control_vector_slots > 0) {
+        /* CAST think_exit single-token logit bias (op `sample_logit_bias`): declared beside the
+         * sampler when think-exit steering or slotted control vectors are active. */
+        rad_op  scratch_te_op = 0;
+        rad_buf scratch_te_cols = 0, scratch_te_boosts = 0;
+        rad_op&  te_op     = sizing ? scratch_te_op     : r.op_think_exit_bias;
+        rad_buf& te_cols   = sizing ? scratch_te_cols   : r.buf_te_cols;
+        rad_buf& te_boosts = sizing ? scratch_te_boosts : r.buf_te_boosts;
+        RadParam tep[2] = {
+            RadParam{ "M", RAD_P_RANGE, 1, te_rows, nullptr },
+            RadParam{ "n_vocab", RAD_P_INT, (long long)sc.n_vocab_local, 0, nullptr },
+        };
+        te_op = rad_decl_op(b, "sample_logit_bias", tep, 2, nullptr, 0);
+        RadBufDecl tdb{};
+        tdb.dtype = RAD_I32; tdb.rank = 1; tdb.shape[0] = te_rows; tdb.kind = RAD_BUF_PERSIST;
+        te_cols = rad_decl_buffer(b, "cast.think_exit_cols", &tdb);
+        tdb.dtype = RAD_F32;
+        te_boosts = rad_decl_buffer(b, "cast.think_exit_boosts", &tdb);
+        if (!sizing) r.te_rows_cap = te_rows;
+        if (!te_cols || !te_boosts) return RAD_E_STATE;
+    }
+
+    if (ja_guard_enabled()) {
+        /* Native ja_script_guard 3-tier full-vocab logit bias (op `sample_logit_bias_table`). */
+        rad_op  scratch_jg_op = 0;
+        rad_buf scratch_jg_modes = 0, scratch_jg_table = 0;
+        rad_op&  jg_op    = sizing ? scratch_jg_op    : r.op_ja_guard_bias;
+        rad_buf& jg_modes = sizing ? scratch_jg_modes : r.buf_jg_modes;
+        rad_buf& jg_table = sizing ? scratch_jg_table : r.buf_jg_table;
+        RadParam jgp[2] = {
+            RadParam{ "M", RAD_P_RANGE, 1, te_rows, nullptr },
+            RadParam{ "n_vocab", RAD_P_INT, (long long)sc.n_vocab_local, 0, nullptr },
+        };
+        jg_op = rad_decl_op(b, "sample_logit_bias_table", jgp, 2, nullptr, 0);
+        RadBufDecl jmb{};
+        jmb.dtype = RAD_I32; jmb.rank = 1; jmb.shape[0] = te_rows; jmb.kind = RAD_BUF_PERSIST;
+        jg_modes = rad_decl_buffer(b, "ja_guard.modes", &jmb);
+        RadBufDecl jtb{};
+        jtb.dtype = RAD_F32; jtb.rank = 2;
+        jtb.shape[0] = 3; jtb.shape[1] = sc.n_vocab_local;
+        jtb.kind = RAD_BUF_PERSIST;
+        jg_table = rad_decl_buffer(b, "ja_guard.table", &jtb);
+        if (!sizing) {
+            r.jg_rows_cap = te_rows;
+            r.jg_table_uploaded = false;
+        }
+        if (!jg_modes || !jg_table) return RAD_E_STATE;
+    }
+    return RAD_OK;
 }
 
 /* ------------------------------------------------------------------ the tiering seam
@@ -1748,6 +1778,8 @@ void Engine::rank_loop(int index) {
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
                     if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
                         s = issue_think_exit_rows(r);
+                    if (s >= 0 && b->draft_pass == 0 && ja_guard_any_)
+                        s = issue_ja_guard_rows(r);
                     if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
@@ -2069,6 +2101,7 @@ int Engine::step_loop() {
         so.n_rows = logit_row;
         if (const int ss = stage_scored_rows(plan, so, cancel); ss < 0) return fail_loop(ss);
         stage_think_exit_rows(plan, so);
+        stage_ja_guard_rows(plan, so);
 
         /* The sampler's host work, run while the ranks enqueue (see build_mu_ in engine.h). It
          * touches only request state and host grammar automata; Sampler::run issues the uploads
@@ -3396,6 +3429,94 @@ int Engine::issue_think_exit_rows(Rank& r) {
         make_opd(r.buf_te_boosts, n_rows),
     };
     return rad_issue(&r.ctx, r.op_think_exit_bias, ops, 3, n_rows);
+}
+
+/* Native ja_script_guard: per-row 3-tier full-vocab soft logit bias. Disabled by default. */
+void Engine::stage_ja_guard_rows(const StepPlan& plan, const StepOut& so) {
+    ja_guard_rows_.clear();
+    ja_guard_any_ = false;
+    if (!ja_guard_enabled() || so.n_rows <= 0) return;
+
+    ja_guard_rows_.assign((size_t)so.n_rows, 0);
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
+        const Request* r = e.req;
+        if (!r || r->ja_guard_mode == 0) continue;
+        const int32_t n_rows = e.is_prefill ? 1 : (1 + e.n_spec);
+        for (int32_t k = 0; k < n_rows; ++k) {
+            const int32_t row = so.first_row[i] + k;
+            if (row >= 0 && row < so.n_rows) {
+                ja_guard_rows_[(size_t)row] = (int32_t)r->ja_guard_mode;
+                ja_guard_any_ = true;
+            }
+        }
+    }
+}
+
+int Engine::issue_ja_guard_rows(Rank& r) {
+    if (!ja_guard_any_ || !r.op_ja_guard_bias || !r.buf_jg_modes || !r.buf_jg_table)
+        return RAD_OK;
+    const SamplerConfig& scfg = r.sampler.config();
+    const int64_t width = scfg.n_vocab_local;
+    const int64_t voff  = scfg.vocab_off;
+    if (width <= 0 || r.jg_rows_cap <= 0) return RAD_E_STATE;
+
+    const RadStream st = r.ctx.stream();
+    if (!r.jg_table_uploaded) {
+        void* const dev_table = r.ctx.buf_ptr(r.buf_jg_table);
+        if (!dev_table) return RAD_E_STATE;
+        const int64_t nbytes = (int64_t)3 * width * (int64_t)sizeof(float);
+        float* const stage = static_cast<float*>(rad_dev_alloc(nbytes, RAD_MEM_HOST_PINNED));
+        if (!stage) return RAD_E_NOMEM;
+        ja_guard_fill_table(stage, voff, width);
+        const int cp = rad_memcpy_async(dev_table, stage, nbytes, st);
+        const int sy = (cp >= 0) ? rad_stream_sync(st) : cp;
+        rad_dev_free(stage, RAD_MEM_HOST_PINNED);
+        RAD_TRY(sy);
+        r.jg_table_uploaded = true;
+        RAD_INFO("ja_guard: rank %d uploaded bias table [3, %lld] (vocab_off=%lld)",
+                 r.index, (long long)width, (long long)voff);
+    }
+
+    const int64_t n_rows = std::min<int64_t>((int64_t)ja_guard_rows_.size(), r.jg_rows_cap);
+    if (n_rows <= 0) return RAD_OK;
+    int32_t max_row = -1;
+    for (int64_t m = 0; m < n_rows; ++m)
+        if (ja_guard_rows_[(size_t)m] > 0) max_row = (int32_t)m;
+    if (max_row < 0) return RAD_OK;
+    const int64_t issue_rows = (int64_t)max_row + 1;
+
+    if (!r.jg_modes_stage[0] || !r.jg_modes_stage[1]) {
+        for (int k = 0; k < 2; ++k) {
+            if (!r.jg_modes_stage[k])
+                r.jg_modes_stage[k] = static_cast<int32_t*>(
+                    rad_dev_alloc(r.jg_rows_cap * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+        }
+        if (!r.jg_modes_stage[0] || !r.jg_modes_stage[1]) return RAD_E_NOMEM;
+    }
+    const int bank = r.jg_stage_wr;
+    r.jg_stage_wr ^= 1;
+    int32_t* const modes_stage = r.jg_modes_stage[bank];
+    std::memcpy(modes_stage, ja_guard_rows_.data(), (size_t)issue_rows * sizeof(int32_t));
+
+    void* const dev_modes = r.ctx.buf_ptr(r.buf_jg_modes);
+    if (!dev_modes) return RAD_E_STATE;
+    RAD_TRY(rad_memcpy_async(dev_modes, modes_stage, issue_rows * (int64_t)sizeof(int32_t), st));
+
+    auto make_opd = [](rad_buf h, int64_t rows) {
+        RadOperand o{};
+        o.kind   = RAD_OPK_BUF;
+        o.handle = h;
+        o.rows   = rows;
+        return o;
+    };
+    const RadOperand ops[3] = {
+        make_opd(r.program.logits_buf, issue_rows),
+        make_opd(r.buf_jg_modes, issue_rows),
+        make_opd(r.buf_jg_table, 3),
+    };
+    return rad_issue(&r.ctx, r.op_ja_guard_bias, ops, 3, issue_rows);
 }
 
 /* A scored step's logits: the dot product of a row's hidden state with each candidate's table row,

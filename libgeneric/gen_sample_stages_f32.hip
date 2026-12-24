@@ -198,6 +198,23 @@ __global__ __launch_bounds__(64) void logit_bias_kernel(
     if (isfinite(v)) lg[idx] = v + b;
 }
 
+// ---------------------------------------------------------------------------- sample_logit_bias_table
+// Per-row 3-tier full-vocab additive logit bias. Preserves non-finite entries (such as -inf masks).
+__global__ __launch_bounds__(256) void logit_bias_table_kernel(
+    float* __restrict__ lg, const int32_t* __restrict__ modes, const float* __restrict__ table,
+    uint32_t M, uint32_t n_vocab, uint32_t lg_ld) {
+    const uint32_t m   = blockIdx.y;
+    const uint32_t col = blockIdx.x * 256u + threadIdx.x;
+    if (m >= M || col >= n_vocab) return;
+    const int32_t mode = modes[m];
+    if (mode < 1 || mode > 3) return;
+    const float b = table[(size_t)(mode - 1) * (size_t)n_vocab + col];
+    if (b == 0.0f || !isfinite(b)) return;
+    const size_t idx = (size_t)m * lg_ld + (size_t)col;
+    const float  v   = lg[idx];
+    if (isfinite(v)) lg[idx] = v + b;
+}
+
 // ---------------------------------------------------------------------------- sample_penalties
 // ref_sample_penalties, in llama.cpp's order:
 //
@@ -1390,6 +1407,24 @@ extern "C" int gen_rad_sample_logit_bias(const RadArgs* a, RadStream s) {
     return stage_rc(gen_emit(s, logit_bias_kernel, dim3(grid), dim3(64), 0,
                              (float*)lg->data, (const int32_t*)cols->data,
                              (const float*)boosts->data, (uint32_t)M, (uint32_t)nv,
+                             (uint32_t)ld));
+}
+
+extern "C" int gen_rad_sample_logit_bias_table(const RadArgs* a, RadStream s) {
+    const RadTensor* lg;
+    long long M = 0, nv = 0, ld = 0;
+    GEN_NEED(logits_of(a, &lg, &M, &nv, &ld));
+    const RadTensor* modes = gen_opt(a, 1);
+    const RadTensor* table = gen_opt(a, 2);
+    if (!modes || !table || !lg->data || !modes->data || !table->data) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_i32(modes));
+    GEN_NEED(dt_f32(table));
+    if (!gen_contig(modes) || !gen_contig(table)) return GEN_NO(RAD_E_STRIDE);
+    if (gen_numel(modes) < M || gen_numel(table) < 3 * nv) return GEN_NO(RAD_E_SHAPE);
+    const dim3 grid((uint32_t)((nv + 255) / 256), (uint32_t)M);
+    return stage_rc(gen_emit(s, logit_bias_table_kernel, grid, dim3(256), 0,
+                             (float*)lg->data, (const int32_t*)modes->data,
+                             (const float*)table->data, (uint32_t)M, (uint32_t)nv,
                              (uint32_t)ld));
 }
 

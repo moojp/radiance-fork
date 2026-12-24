@@ -145,6 +145,7 @@ struct OaiRequest {
     bool want_logprobs = false;
 
     bool tools_present = false;
+    uint8_t ja_guard_mode = 0;
     /* Resolved per-request reasoning_effort (e.g. "low", "medium", "high"), empty if unset. */
     std::string reasoning_effort;
     /* OpenAI's deprecated functions API: the request sent `functions`, so the reply carries its

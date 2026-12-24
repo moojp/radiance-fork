@@ -511,6 +511,13 @@ extern "C" int gen_shape_sample_logit_bias(const RadParam* p, int n_p, int opera
     GEN_RET(opd(kF32, M, nv), opd_idx(M, 0, nv, -1), opd(kF32, M));
 }
 
+extern "C" int gen_shape_sample_logit_bias_table(const RadParam* p, int n_p, int operand,
+                                                 RadOpdDesc* out) {
+    const int64_t M = PI("M"), nv = PI("n_vocab");
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    GEN_RET(opd(kF32, M, nv), opd_idx(M, 0, 4, 0), opd(kF32, 3, nv));
+}
+
 extern "C" int gen_shape_sample_topk(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), nv = PI("n_vocab"), nc = 64;
     GEN_RET(opd(kF32, M, nv), opd_sample_params(M), opd(kI32, M, nc), opd(kF32, M, nc),

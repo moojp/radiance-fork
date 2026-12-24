@@ -2985,6 +2985,12 @@ SHAPE_FN(sample_logit_bias) {
     return Opd().f32({ M, nv }).idx({ M }, nv).sig({ M }).finish("sample_logit_bias", operand, out);
 }
 
+SHAPE_FN(sample_logit_bias_table) {
+    const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
+    if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().f32({ M, nv }).idx({ M }, 4).sig({ 3, nv }).finish("sample_logit_bias_table", operand, out);
+}
+
 SHAPE_FN(sample_argmax) {
     int64_t M = 0, nv = 0;
     Opd o;

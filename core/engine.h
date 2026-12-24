@@ -926,6 +926,8 @@ private:
     };
     void stage_think_exit_rows(const StepPlan& plan, const StepOut& so);
     int  issue_think_exit_rows(Rank& r);
+    void stage_ja_guard_rows(const StepPlan& plan, const StepOut& so);
+    int  issue_ja_guard_rows(Rank& r);
     bool think_exit_needs_pid() const;
     struct TgatePidRow { int32_t slot; uint64_t id; bool use_control_vector; bool is_prefill; };
     std::vector<TgatePidRow> tgate_pid_rows_;
@@ -1414,6 +1416,8 @@ private:
     std::vector<RadControlVector>  cvec_views_;
     CvecCastState                  cvec_cast_;
     std::vector<ThinkExitRow>      think_exit_rows_;
+    std::vector<int32_t>           ja_guard_rows_;
+    bool                           ja_guard_any_ = false;
     /* Double-buffered pinned host shadow of rank 0's tgate_pid_state so an issued-ahead step
      * never races with the async D2H copy of the step being collected. */
     float*                         tgate_pid_host_[2]      = { nullptr, nullptr };

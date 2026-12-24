@@ -4,6 +4,7 @@
 #include "json_partial.h"
 #include "rad_internal.h"
 #include "mm/processor.h"
+#include "text/ja_guard.h"
 #include "server/adapters/nemotron35.h"
 
 #include "util/json.h"
@@ -2403,6 +2404,16 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
             }
             out->last_user = std::move(t);
             break;
+        }
+        if (ja_guard_enabled()) {
+            std::string mname, reason;
+            out->ja_guard_mode = ja_guard_select_mode(out->model, messages, false, &mname, &reason);
+            if (ja_guard_log_enabled() && mname != "model_unmatched") {
+                if (reason.empty())
+                    RAD_INFO("ja_guard: model=%s mode=%s", out->model.c_str(), mname.c_str());
+                else
+                    RAD_INFO("ja_guard: model=%s mode=%s reason=%s", out->model.c_str(), mname.c_str(), reason.c_str());
+            }
         }
     }
 

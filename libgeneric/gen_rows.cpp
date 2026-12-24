@@ -565,6 +565,12 @@ ROW_DEV_NOTUNE("sample_logit_bias_f32", "sample_logit_bias", "sample",
     "f32 logits, i32 cols, f32 boosts",
     GEN_PRIO_ONLY, cSampleVoc, gen_rad_sample_logit_bias, nullptr, nullptr, nullptr, gen_shape_sample_logit_bias, nullptr),
 
+ROW_DEV_NOTUNE("sample_logit_bias_table_f32", "sample_logit_bias_table", "sample",
+    "per-row 3-tier full-vocab additive logit bias",
+    D_7,
+    "f32 logits, i32 modes, f32 table",
+    GEN_PRIO_ONLY, cSampleVoc, gen_rad_sample_logit_bias_table, nullptr, nullptr, nullptr, gen_shape_sample_logit_bias_table, nullptr),
+
 ROW_DEV_NOTUNE("sample_topk_f32", "sample_topk", "sample",
     "exact radix top-k over a logits row with bitonic sort descending, optional vocab-parallel pairs",
     "any M and vocabulary, n_cand <= 4096; chained at M <= 64",

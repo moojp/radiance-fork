@@ -949,6 +949,8 @@ struct Request {
     /* True when the request supplied non-empty `tools`; used by CAST to bypass Answer-phase
      * (phase 4) expert steering while keeping <think>-phase (phase 2/3) steering active. */
     bool                 has_tools = false;
+    /* Per-request ja_script_guard mode: 0=off, 1=both(kr+cn), 2=cn_only, 3=kr_only. */
+    uint8_t              ja_guard_mode = 0;
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;

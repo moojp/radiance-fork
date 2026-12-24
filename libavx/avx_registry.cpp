@@ -900,6 +900,8 @@ SIMPLE("avx_sample_mask", "sample_mask", "sample", "grammar bitmask application"
        L(sample_mask)),
 SIMPLE("avx_sample_logit_bias", "sample_logit_bias", "sample", "per-row single-token logit bias",
        DT_FLOAT, L(sample_logit_bias)),
+SIMPLE("avx_sample_logit_bias_table", "sample_logit_bias_table", "sample",
+       "per-row 3-tier full-vocab logit bias", DT_FLOAT, L(sample_logit_bias_table)),
 SIMPLE("avx_sample_pick", "sample_pick", "sample", "seeded inverse-CDF draw", DT_FLOAT,
        L(sample_pick)),
 SIMPLE("avx_sample_argmax", "sample_argmax", "sample", "greedy pick", DT_FLOAT, L(sample_argmax)),
