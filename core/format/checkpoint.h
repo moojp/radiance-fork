@@ -490,6 +490,12 @@ struct CkptWeight {
     /* An `import` rule's form, applied by ckpt_plane_rows (the weight is then `imported`).
      * `rounded` counts the shipped scales `form.scale` does not hold exactly and `max_rel` is their
      * largest relative change, both found by ckpt_import_form. */
+    /* A weight narrowed to some of its rows (`keep_dim` 0) or columns (1) by ckpt_narrow: `full` is
+     * the whole weight and `keep` the index each takes there, -1 for one of zeros, set before the
+     * first read. Read by ckpt_rows_f32 alone, so a recipe rule stores it. */
+    std::shared_ptr<const CkptWeight> full;
+    std::shared_ptr<const std::vector<int32_t>> keep;
+    int         keep_dim = 0;
     ImportForm  form{};
     int64_t     rounded = 0;
     double      max_rel = 0;
@@ -502,6 +508,11 @@ struct CkptWeight {
  * there; anything else with the reason in `why`. */
 int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, bool optional,
                  CkptWeight* out, std::string* why);
+
+/* Narrow a resolved matrix `w` to `n` of its rows (`dim` 0) or columns (1). Which ones is
+ * CkptWeight::keep, which the caller sets before reading. RAD_E_SHAPE, with `why`, when `w` is not
+ * a matrix, holds fewer, or is narrowed already. */
+int ckpt_narrow(CkptWeight* w, int dim, int64_t n, std::string* why);
 
 /* The quantiser name of a recipe rule rad-convert handles itself through ckpt_import_form. */
 constexpr const char* kImportRule = "import";

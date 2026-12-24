@@ -6754,6 +6754,42 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
         return rc;
     };
     if (r0 < 0 || nr < 0 || r0 > w.rows || nr > w.rows - r0) return refuse(RAD_E_SHAPE, "rows out of range");
+    if (w.full) {
+        const CkptWeight& f = *w.full;
+        const int64_t kept = w.keep_dim == 0 ? w.rows : w.cols, whole = w.keep_dim == 0 ? f.rows : f.cols;
+        if (!w.keep || (int64_t)w.keep->size() != kept)
+            return refuse(RAD_E_STATE, "'" + w.name + "' is narrowed and nothing says to which units");
+        const int32_t* k = w.keep->data();
+        for (int64_t i = 0; i < kept; ++i)
+            if (k[i] < -1 || k[i] >= whole)
+                return refuse(RAD_E_SHAPE, "'" + w.name + "' does not hold the units it is narrowed to");
+        if (w.keep_dim == 0) {
+            for (int64_t i = r0; i < r0 + nr;) {      /* one read a run of neighbours */
+                int64_t n = 1;
+                if (k[i] < 0) {
+                    std::memset(out + (i - r0) * w.cols, 0, (size_t)w.cols * sizeof(float));
+                    ++i;
+                    continue;
+                }
+                while (i + n < r0 + nr && k[i + n] == k[i] + n) ++n;
+                const int rc = ckpt_rows_f32(f, k[i], n, out + (i - r0) * w.cols, why);
+                if (rc != RAD_OK) return rc;
+                i += n;
+            }
+            return RAD_OK;
+        }
+        constexpr int64_t kStep = 256;
+        std::vector<float> buf((size_t)(std::min(nr, kStep) * f.cols));
+        for (int64_t r = 0; r < nr; r += kStep) {
+            const int64_t n = std::min(kStep, nr - r);
+            const int rc = ckpt_rows_f32(f, r0 + r, n, buf.data(), why);
+            if (rc != RAD_OK) return rc;
+            for (int64_t i = 0; i < n; ++i)
+                for (int64_t c = 0; c < kept; ++c)
+                    out[(r + i) * kept + c] = k[c] < 0 ? 0.0f : buf[(size_t)(i * f.cols + k[c])];
+        }
+        return RAD_OK;
+    }
     /* A rotated weight's codes are in the rotated basis; its f32 value needs the container's tables
      * to decode, and nothing re-quantises it. */
     if (w.paro)
@@ -6893,6 +6929,23 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
             base += pr;
         }
     }
+    return RAD_OK;
+}
+
+int ckpt_narrow(CkptWeight* w, int dim, int64_t n, std::string* why) {
+    if (!w || w->full || w->rank != 2 || dim < 0 || dim > 1 || n <= 0 || n > w->shape[dim]) {
+        if (why) *why = "'" + (w ? w->name : std::string()) + "' cannot be narrowed to " +
+                        std::to_string(n) + (dim ? " columns" : " rows");
+        return RAD_E_SHAPE;
+    }
+    auto whole = std::make_shared<const CkptWeight>(*w);
+    w->full = std::move(whole);
+    w->keep_dim = dim;
+    w->shape[dim] = n;
+    (dim ? w->cols : w->rows) = n;
+    w->trivial = w->imported = false;
+    w->enc = RadEncoding{};
+    w->why = "it is narrowed to its live units, which only a quantiser rule writes";
     return RAD_OK;
 }
 
@@ -8059,6 +8112,10 @@ int Checkpoint::raon_mhc_fuse() {
 
 int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* dst,
                     std::string* why) {
+    if (w.full) {      /* narrowed: its planes are the whole weight's */
+        if (why) *why = "'" + w.name + "' " + w.why;
+        return RAD_E_UNSUPPORTED;
+    }
     auto refuse = [&](int rc, std::string m) {
         if (why) *why = std::move(m);
         return rc;

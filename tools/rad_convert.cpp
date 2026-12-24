@@ -19,6 +19,7 @@
 #include "device/device.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
+#include "format/expert_units.h"
 #include "format/imatrix.h"
 #include "format/quantise.h"
 #include "format/recipe.h"
@@ -83,8 +84,8 @@ bool file_exists(const std::string& p) { std::ifstream f(p); return (bool)f; }
 
 /* ---- resumable writes: a journal of finished weights beside the output ---------------
  * Without it a kill throws away every finished expert, because begin() truncates. The journal
- * names each quantised weight after its planes are on disk (small ones in batches), so the next run can keep those and
- * re-quantise only the unfinished remainder. It is deleted when finish() succeeds. */
+ * names each quantised weight after its planes are on disk (small ones in batches), so the next
+ * run can keep those and re-quantise only the unfinished remainder. It is deleted when finish() succeeds. */
 std::mutex g_journal_mu;
 
 std::string journal_path(const std::string& out) { return out + ".journal"; }
@@ -231,6 +232,15 @@ void usage() {
         "                       ranks the model's experts for a recipe's rank:LO-HI rules: the\n"
         "                       radiance-expert-stats JSON's `decode` counts summed over layers,\n"
         "                       rank 1 the busiest. Required when a rule names a rank\n"
+        "      --expert-widths FILE\n"
+        "                       stores each mixture-of-experts expert it lists without the hidden\n"
+        "                       units that do nothing (an all-zero column of its second matrix):\n"
+        "                       lines `<layer prefix> <expert> <width>`, the width its live units\n"
+        "                       rounded up. A recipe rule must quantise both its matrices\n"
+        "      --calib-rows DIR calibrates each expert's matrices to its own input, from the rows\n"
+        "                       RADIANCE_CALIB_ROWS_EXPERT sampled (rows.r*.bin). Its second\n"
+        "                       matrix's input is made from them: ungated tanh-clamped relu^2\n"
+        "                       experts only. An expert with no rows reads `calib=` as ever\n"
         "      --list-quantizers  every quantiser loaded and the options each takes, then exit\n"
         "      --arch ID        override the architecture id from the checkpoint\n"
         "      --home DIR       $RADIANCE_HOME (kernels/, architectures/, quantizers/)\n"
@@ -411,6 +421,7 @@ int main(int argc, char** argv) {
     bool     max_spec_given = false;
     int      report_n = 20;
     bool     no_error = false;
+    std::string widths_path, rows_dir;
     bool     verbose = false, plan_only = false, list_quant = false;
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
@@ -442,6 +453,8 @@ int main(int argc, char** argv) {
         else if (a == "--recipe")    recipe_files.push_back(next("--recipe"));
         else if (a == "--quant")     quant_flags.push_back(next("--quant"));
         else if (a == "--expert-stats") expert_stats = next("--expert-stats");
+        else if (a == "--expert-widths") widths_path = next("--expert-widths");
+        else if (a == "--calib-rows") rows_dir = next("--calib-rows");
         else if (a == "--list-quantizers") list_quant = true;
         else if (a == "--arch")      arch_override = next("--arch");
         else if (a == "--home")      home = next("--home");
@@ -1042,6 +1055,21 @@ int main(int argc, char** argv) {
     }
     ctx.max_audio_frames = probe.audio_frames > 0 ? probe.audio_frames : 0;
 
+    ExpertWidths expert_widths;
+    CalibRowFiles row_files;
+    {
+        std::string why;
+        if (!widths_path.empty() && expert_widths.load(widths_path, &why) != RAD_OK) {
+            RAD_ERR("--expert-widths %s", why.c_str());
+            return 2;
+        }
+        if (!rows_dir.empty() && row_files.open(rows_dir, &why) != RAD_OK) {
+            RAD_ERR("--calib-rows %s", why.c_str());
+            return 2;
+        }
+    }
+    const double relu2_clamp = rad_meta_getf(&meta.m, "squared_relu_tanh_clamp_scale", 0.0);
+
     /* Each weight's planned encoding, answered to declare via rad_weight_encoding: the recipe's
      * when a rule matches, else the checkpoint's own when trivial, or a --reuse container's entry
      * when its checkpoint shard was skipped. Answers are memoised, except not-found names, which
@@ -1069,7 +1097,7 @@ int main(int argc, char** argv) {
         if (it != logical.end()) { *out = &it->second; return it->second.status; }
         CkptWeight cw;
         std::string why;
-        const int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
+        int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
         if (rc == RAD_E_NOTFOUND && reuse.is_open() && !ck.missing_shards().empty()) {
             const RadNameMap* nm_hit = nullptr;
             for (const auto& nm : prog.name_map)
@@ -1113,12 +1141,18 @@ int main(int argc, char** argv) {
             }
         }
         if (rc == RAD_E_NOTFOUND) return rc;
+        int unit_dim = 0;
+        const int64_t units = expert_widths.of(name, &unit_dim);
+        if (rc >= 0 && units > 0) rc = ckpt_narrow(&cw, unit_dim, units, &why);
         Logical L;
         L.src = std::move(cw);
         const RecipeRule* r = rc < 0 ? nullptr : recipe.match(name);
         if (rc < 0) {
             L.status = rc;
             L.why = why;
+        } else if (r && r->quantizer == kImportRule && L.src.full) {
+            L.status = RAD_E_UNSUPPORTED;
+            L.why = r->origin + " (import): " + L.src.why;
         } else if (r && r->quantizer == kImportRule) {
             std::string w2;
             const int st = ckpt_import_form(&L.src, import_forms[r], &w2);
@@ -1299,6 +1333,56 @@ int main(int argc, char** argv) {
                      "written: %s%s", unread.size(), ck.tensors().size(), list.c_str(),
                      unread.size() > 8 ? ", ..." : "");
         }
+    }
+
+    /* --expert-widths: which units each narrowed pair keeps, read from its second matrix. Before
+     * anything is written, so a width too small for its expert is named here. */
+    if (!widths_path.empty()) {
+        std::vector<std::pair<Logical*, Logical*>> pairs;       /* first and second matrix */
+        size_t unused = 0;
+        for (const auto& [at, w] : expert_widths.width) {
+            const auto up = logical.find(expert_weight(at.first, at.second, 0));
+            const auto dn = logical.find(expert_weight(at.first, at.second, 1));
+            if (up == logical.end() && dn == logical.end()) { ++unused; continue; }
+            if (up == logical.end() || dn == logical.end() || !up->second.declared ||
+                !dn->second.declared) {
+                RAD_ERR("--expert-widths: '%s' expert %lld is declared without one of its matrices",
+                        at.first.c_str(), (long long)at.second);
+                return 1;
+            }
+            pairs.push_back({ &up->second, &dn->second });
+        }
+        if (unused) {
+            RAD_ERR("--expert-widths %s: %zu line(s) name an expert this model does not declare",
+                    widths_path.c_str(), unused);
+            return 1;
+        }
+        int64_t n_bad = 0, live = 0, kept = 0, whole = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : n_bad, live, kept, whole)
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            CkptWeight &up = pairs[i].first->src, &dn = pairs[i].second->src;
+            auto keep = std::make_shared<std::vector<int32_t>>();
+            std::string why;
+            int64_t n = 0;
+            if (up.full->rows != dn.full->cols) why = "'" + up.name + "' and '" + dn.name +
+                                                      "' do not hold the same units";
+            else if (expert_live_units(*dn.full, dn.cols, keep.get(), &n, &why) == RAD_OK) {
+                live += n;
+                kept += dn.cols;
+                whole += dn.full->cols;
+                up.keep = dn.keep = keep;
+                continue;
+            }
+            if (++n_bad <= 4) RAD_ERR("--expert-widths: %s", why.c_str());
+        }
+        if (n_bad) {
+            RAD_ERR("--expert-widths %s: %lld expert(s) cannot be stored as asked",
+                    widths_path.c_str(), (long long)n_bad);
+            return 1;
+        }
+        RAD_INFO("widths   %zu expert(s): %lld of %lld hidden units are live, %lld stored "
+                 "(%.2f%%)", pairs.size(), (long long)live, (long long)whole, (long long)kept,
+                 100.0 * (double)kept / (double)std::max<int64_t>(whole, 1));
     }
 
     {
@@ -2008,6 +2092,12 @@ int main(int argc, char** argv) {
         std::string extra_fp = "data_off=" + std::to_string(w.data_offset()) +
                                ";imat=" + imat_path + ";lmap=" + lora_map +
                                ";lstr=" + std::to_string(lora_strength);
+        if (!widths_path.empty()) {
+            extra_fp += ";widths=";
+            for (const auto& [at, u] : expert_widths.width)
+                extra_fp += at.first + " " + std::to_string(at.second) + " " + std::to_string(u) + ",";
+        }
+        if (!rows_dir.empty()) extra_fp += ";rows=" + rows_dir + ":" + row_files.fingerprint();
         for (const auto& s : add_files) extra_fp += ";add=" + s;
         for (const auto& s : lora_paths) extra_fp += ";lora=" + s;
         std::vector<std::string> sorted_changed(changed.begin(), changed.end());
@@ -2040,6 +2130,90 @@ int main(int argc, char** argv) {
         return for_row_pieces(n, true, why, [&](int64_t a, int64_t m, std::string* w1) {
             return ckpt_rows_f32(src, r0 + a, m, out + a * src.cols, w1);
         });
+    };
+
+    /* --calib-rows: a weight's own input, handed to every quantiser plugin that takes rows, for as
+     * long as the weight is being quantised. */
+    std::vector<RadQuantCalibRowsFn> row_takers;
+    if (!rows_dir.empty()) {
+        for (const Plugin& p : reg.plugins())
+            if (p.kind == RAD_PLUGIN_QUANT && p.handle)
+                if (const auto fn = (RadQuantCalibRowsFn)dlsym(p.handle, "rad_quant_calib_rows"))
+                    row_takers.push_back(fn);
+        if (row_takers.empty()) {
+            RAD_ERR("--calib-rows: no quantiser plugin loaded here takes rows");
+            abort_write();
+            return 1;
+        }
+    }
+    std::atomic<int64_t> n_rows_fit{0}, n_rows_none{0}, n_rows_few{0}, n_rows_plain{0}, n_rows_min{INT64_MAX};
+    constexpr int64_t kLeastRows = 512;
+    struct RowsHeld {
+        const std::vector<RadQuantCalibRowsFn>* fns = nullptr;
+        const char* name = nullptr;
+        ~RowsHeld() { if (name) for (const auto fn : *fns) (void)fn(name, 0, 0, nullptr); }
+    };
+    auto give_rows = [&](const Logical& L, RowsHeld* held, std::string* why) -> int {
+        std::string prefix;
+        int64_t e = 0, n = 0;
+        int dim = 0;
+        if (!L.rule || is_cast_rule(L.rule) ||
+            !expert_weight_name(L.src.name, &prefix, &e, &dim))
+            return RAD_OK;
+        const bool wants = std::find(L.rule->keys.begin(), L.rule->keys.end(), "calib") !=
+                           L.rule->keys.end();
+        if (!wants) return RAD_OK;
+        /* The layer's own second moment is in the checkpoint's order of units, so a second matrix
+         * whose units moved cannot fall back to it. */
+        const bool moved = dim == 1 && L.src.keep && L.src.full &&
+                           expert_units_moved(*L.src.keep, L.src.full->cols);
+        if (row_takers.empty()) {
+            if (!moved) return RAD_OK;
+            *why = "its hidden units moved (--expert-widths), so its calib= needs --calib-rows";
+            return RAD_E_STATE;
+        }
+        const auto up = logical.find(expert_weight(prefix, e, 0));
+        if (up == logical.end() || up->second.status != RAD_OK) {
+            *why = "its expert's first matrix is not planned";
+            return RAD_E_STATE;
+        }
+        const CkptWeight& u = up->second.src;
+        std::string stem = expert_weight(prefix, e, 0);
+        stem.resize(stem.size() - std::strlen(".weight"));
+        std::vector<float> x, h;
+        int64_t own = 0;
+        int st = row_files.read_expert(stem, u.cols, kLeastRows, &x, &n, &own, why);
+        if (st != RAD_OK) return st;
+        if (n == 0 && !moved) { ++n_rows_none; return RAD_OK; }
+        if (dim == 1 && n > 0) {
+            st = expert_down_rows(u, x.data(), n, relu2_clamp, &h, why);
+            if (st != RAD_OK) return st;
+        }
+        const float* rows = dim ? h.data() : x.data();
+        if (moved && std::all_of(h.begin(), h.end(), [](float v) { return v == 0.0f; })) {
+            /* Nothing is known of its input: every unit counts alike, which is plain rounding. */
+            n = L.src.cols;
+            h.assign((size_t)(n * n), 0.0f);
+            for (int64_t i = 0; i < n; ++i) h[(size_t)(i * n + i)] = 1.0f;
+            rows = h.data();
+            ++n_rows_plain;
+        }
+        /* Rows that never wake a unit say nothing about the second matrix. */
+        if (std::all_of(rows, rows + n * L.src.cols, [](float v) { return v == 0.0f; })) {
+            ++n_rows_none;
+            return RAD_OK;
+        }
+        held->fns = &row_takers;
+        held->name = L.src.name.c_str();
+        for (const auto fn : row_takers) {
+            st = fn(L.src.name.c_str(), L.src.cols, n, rows);
+            if (st < 0) { *why = std::string("its calibration rows are refused: ") + rad_strerror(st); return st; }
+        }
+        ++n_rows_fit;
+        if (own < kLeastRows) ++n_rows_few;
+        int64_t was = n_rows_min.load();
+        while (own < was && !n_rows_min.compare_exchange_weak(was, own)) {}
+        return RAD_OK;
     };
 
     /* One weight, start to finish. Its own buffers, so any thread may run it. */
@@ -2182,6 +2356,12 @@ int main(int argc, char** argv) {
         };
         {
             std::string why;
+            RowsHeld held;
+            const int rst = give_rows(L, &held, &why);
+            if (rst != RAD_OK) {
+                RAD_ERR("'%s': %s", name.c_str(), why.c_str());
+                return rst;
+            }
             const int st = quantise_weight(*c.q, c.params.data(), (int)c.params.size(), qw, L.enc,
                                            kQuantBandBytes, io, &why);
             if (st != RAD_OK) {
@@ -2351,6 +2531,13 @@ int main(int argc, char** argv) {
         sharer->err = of->err;
         sharer->err_imp = of->err_imp;
     }
+
+    if (!row_takers.empty())
+        RAD_INFO("calib    %lld expert matrices fitted to rows (at least %lld of its own each; "
+                 "%lld topped up with their layer's, %lld with no row known), %lld left to calib=",
+                 (long long)n_rows_fit.load(), (long long)(n_rows_fit.load() ? n_rows_min.load() : 0),
+                 (long long)n_rows_few.load(), (long long)n_rows_plain.load(),
+                 (long long)n_rows_none.load());
 
     /* What the calibratable fits could not calibrate: those weights rounded to nearest, one line
      * per stem somewhere in this run's stderr (rad_quant.h, RadQuantCalibMissesFn). Total and

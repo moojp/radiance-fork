@@ -82,6 +82,17 @@ inline long long calib_rows_expert_cap() {
     return n;
 }
 
+/* RADIANCE_CALIB_ROWS_DOWN=0: no per-expert sample of the down projection's input, whose rows are the
+ * expert's own width (7168 on NemoChonk-Flash, 4.7 times its gate_up input's): they follow from the
+ * gate_up rows and the expert's first matrix, which is how rad-convert --calib-rows makes them. */
+inline bool calib_rows_expert_down() {
+    static const bool on = [] {
+        const char* s = std::getenv("RADIANCE_CALIB_ROWS_DOWN");
+        return !(s && *s == '0' && !s[1]);
+    }();
+    return on;
+}
+
 inline uint64_t calib_rows_seed() {
     static const uint64_t s = [] {
         const char* e = std::getenv("RADIANCE_CALIB_ROWS_SEED");

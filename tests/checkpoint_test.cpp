@@ -11,6 +11,7 @@
 #include "build/rad_build.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
+#include "format/expert_units.h"
 #include "format/recipe.h"
 #include "../libquant/lq_ggml_planes.h"
 #include "../libquant/lq_ggml_dequant.h"
@@ -7170,4 +7171,266 @@ TEST(kandinsky_imagesr_flash_finishes_and_validates_bridge) {
         Checkpoint ck;
         CHECK_EQ(ck.open(mk_flash(/*with_bridge=*/false)), RAD_E_FORMAT);
     }
+}
+
+/* ---- experts stored without their dead units (format/expert_units.h) ---- */
+
+namespace {
+
+constexpr int64_t kU = 96, kIn = 40, kOut = 70;       /* units, latent width in and out */
+bool unit_dead(int64_t u) { return u % 5 == 1 || (u >= 40 && u < 52); }
+
+T f32_t(const std::string& name, std::vector<int64_t> shape, const std::vector<float>& v) {
+    T t{ name, "F32", shape, std::vector<uint8_t>(v.size() * 4) };
+    std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
+    return t;
+}
+
+float unit_val(int64_t i, int64_t j, int64_t salt) {
+    return (float)((i * 31 + j * 17 + salt * 7 + i * j) % 23 - 11) / 16.0f + 1.0f / 64.0f;
+}
+
+struct ExpertPair {
+    Checkpoint ck;
+    CkptWeight up, down;
+    std::vector<float> wu, wd;
+    int64_t live = 0;
+    bool ok = false;
+    ExpertPair() {
+        wu.resize((size_t)(kU * kIn));
+        wd.resize((size_t)(kOut * kU));
+        for (int64_t u = 0; u < kU; ++u) {
+            live += !unit_dead(u);
+            for (int64_t i = 0; i < kIn; ++i) wu[(size_t)(u * kIn + i)] = unit_val(u, i, 1);
+            for (int64_t o = 0; o < kOut; ++o)
+                wd[(size_t)(o * kU + u)] = unit_dead(u) ? 0.0f : unit_val(o, u, 2);
+        }
+        /* One live unit writes to the last output alone: a scan that stops early would drop it. */
+        for (int64_t o = 0; o + 1 < kOut; ++o) wd[(size_t)(o * kU + 7)] = 0.0f;
+        ok = open_ck(ck, { f32_t("u", { kU, kIn }, wu), f32_t("d", { kOut, kU }, wd) }) == RAD_OK &&
+             resolve_one(ck, "blk.4.ffn_gate_up_exps.3.weight", "u", &up) == RAD_OK &&
+             resolve_one(ck, "blk.4.ffn_down_exps.3.weight", "d", &down) == RAD_OK;
+    }
+};
+
+std::vector<float> all_rows(const CkptWeight& w, int64_t step) {
+    std::vector<float> v((size_t)(w.rows * w.cols), -99.0f);
+    std::string why;
+    for (int64_t r = 0; r < w.rows; r += step)
+        if (ckpt_rows_f32(w, r, std::min(step, w.rows - r), v.data() + r * w.cols, &why) != RAD_OK) {
+            std::fprintf(stderr, "    %s\n", why.c_str());
+            return {};
+        }
+    return v;
+}
+
+/* max(c tanh(W1 x / c), 0)^2 through W2, for one x. */
+std::vector<double> pair_out(const std::vector<float>& u, const std::vector<float>& d, int64_t units,
+                             const float* x, double c) {
+    std::vector<double> y((size_t)kOut, 0.0);
+    for (int64_t k = 0; k < units; ++k) {
+        double s = 0;
+        for (int64_t i = 0; i < kIn; ++i) s += (double)u[(size_t)(k * kIn + i)] * x[i];
+        const double a = std::max(c * std::tanh(s / c), 0.0);
+        for (int64_t o = 0; o < kOut; ++o) y[(size_t)o] += a * a * d[(size_t)(o * units + k)];
+    }
+    return y;
+}
+
+void write_rows(const std::string& path, uint32_t k, uint32_t domain, uint32_t dtype,
+                const std::vector<float>& x, int64_t claim = -1) {
+    unsigned char h[64] = {};
+    std::memcpy(h, "RADROWS1", 8);
+    const uint64_t n = claim >= 0 ? (uint64_t)claim : x.size() / k, seen = n * 3;
+    std::memcpy(h + 8, &k, 4);
+    std::memcpy(h + 16, &n, 8);
+    std::memcpy(h + 24, &seen, 8);
+    std::memcpy(h + 32, &domain, 4);
+    std::memcpy(h + 36, &dtype, 4);
+    std::string b((const char*)h, sizeof h);
+    if (dtype == 2) b.append((const char*)x.data(), x.size() * 4);
+    else {
+        std::vector<uint8_t> t(x.size() * 2);
+        for (size_t i = 0; i < x.size(); ++i)
+            rad_store_f32(t.data(), dtype ? RAD_BF16 : RAD_F16, (int64_t)i, x[i]);
+        b.append((const char*)t.data(), t.size());
+    }
+    write_file(path, b);
+}
+
+}  /* namespace */
+
+TEST(an_expert_matrix_is_known_by_its_name) {
+    std::string p;
+    int64_t e = -1;
+    int dim = -1;
+    CHECK(expert_weight_name("blk.16.ffn_gate_up_exps.511.weight", &p, &e, &dim));
+    CHECK_EQ(p, std::string("blk.16"));
+    CHECK_EQ(e, 511);
+    CHECK_EQ(dim, 0);
+    CHECK(expert_weight_name("mtp.blk.92.ffn_down_exps.0.weight", &p, &e, &dim));
+    CHECK_EQ(p, std::string("mtp.blk.92"));
+    CHECK_EQ(dim, 1);
+    CHECK_EQ(expert_weight("blk.16", 7, 1), std::string("blk.16.ffn_down_exps.7.weight"));
+    for (const char* no : { "blk.1.ffn_down.weight", "blk.1.ffn_down_exps.weight",
+                            "blk.1.ffn_down_exps.x.weight", "blk.1.ffn_down_exps.3.bias",
+                            "blk.1.ffn_down_exps..weight", ".ffn_down_exps.3.weight" })
+        CHECK(!expert_weight_name(no, &p, &e, &dim));
+
+    const std::string dir = fresh_dir();
+    write_file(dir + "/w", "# layer expert width\nblk.4 3 80  # tail\n\nblk.4 5 96\n");
+    ExpertWidths w;
+    std::string why;
+    REQUIRE_EQ(w.load(dir + "/w", &why), RAD_OK);
+    CHECK_EQ(w.of("blk.4.ffn_down_exps.3.weight", &dim), 80);
+    CHECK_EQ(dim, 1);
+    CHECK_EQ(w.of("blk.4.ffn_gate_up_exps.5.weight", &dim), 96);
+    CHECK_EQ(dim, 0);
+    CHECK_EQ(w.of("blk.5.ffn_gate_up_exps.5.weight", &dim), 0);
+    CHECK_EQ(w.of("blk.4.ffn_norm.weight", &dim), 0);
+    for (const char* bad : { "", "blk.4 3\n", "blk.4 3 0\n", "blk.4 -1 80\n", "blk.4 3 80 9\n",
+                             "blk.4 3 80\nblk.4 3 96\n" }) {
+        write_file(dir + "/bad", bad);
+        ExpertWidths b;
+        CHECK(b.load(dir + "/bad", &why) < 0);
+    }
+}
+
+TEST(an_expert_is_read_without_its_dead_units_and_computes_the_same) {
+    ExpertPair p;
+    REQUIRE(p.ok);
+    std::vector<int32_t> keep;
+    int64_t live = 0;
+    std::string why;
+    CHECK_EQ(expert_live_units(p.down, p.live - 1, &keep, &live, &why), RAD_E_SHAPE);
+    CHECK(has(why, "live units"));
+    for (const int64_t width : { p.live, (int64_t)80, kU }) {
+        REQUIRE_EQ(expert_live_units(p.down, width, &keep, &live, &why), RAD_OK);
+        CHECK_EQ(live, p.live);
+        REQUIRE_EQ((int64_t)keep.size(), width);
+        /* Every live unit once and in order; whole, each in its place; narrower, the zero ones
+         * spread so that no run of units has two more of them than another as long. */
+        int64_t n_on = 0, last = -1;
+        for (int64_t k = 0; k < width; ++k) {
+            const int32_t c = keep[(size_t)k];
+            if (c < 0) continue;
+            CHECK(c > last);
+            last = c;
+            ++n_on;
+            if (width == kU) CHECK_EQ((int64_t)c, k);
+            else CHECK(std::llabs(n_on * width - (k + 1) * live) <= width);
+        }
+        CHECK_EQ(n_on, live);
+        CHECK_EQ(expert_units_moved(keep, kU), width != kU);
+        CkptWeight up = p.up, down = p.down;
+        REQUIRE_EQ(ckpt_narrow(&up, 0, width, &why), RAD_OK);
+        REQUIRE_EQ(ckpt_narrow(&down, 1, width, &why), RAD_OK);
+        CHECK_EQ(up.rows, width);
+        CHECK_EQ(up.shape[0], width);
+        CHECK_EQ(down.cols, width);
+        CHECK_EQ(down.shape[1], width);
+        CHECK(!up.trivial && !down.trivial);
+        /* Neither rows nor planes before the units are named; planes never. */
+        std::vector<float> f((size_t)(width * kOut));
+        CHECK_EQ(ckpt_rows_f32(up, 0, 1, f.data(), &why), RAD_E_STATE);
+        up.keep = down.keep = std::make_shared<const std::vector<int32_t>>(keep);
+        CHECK_EQ(ckpt_plane_rows(up, 0, 0, 1, f.data(), &why), RAD_E_UNSUPPORTED);
+        const std::vector<float> u = all_rows(up, 7), d = all_rows(down, 9);
+        REQUIRE(!u.empty() && !d.empty());
+        CHECK(u == all_rows(up, width) && d == all_rows(down, kOut));
+        for (int64_t k = 0; k < width; ++k)
+            for (int64_t i = 0; i < kIn; ++i)
+                CHECK_EQ(u[(size_t)(k * kIn + i)],
+                         keep[(size_t)k] >= 0 ? p.wu[(size_t)(keep[(size_t)k] * kIn + i)] : 0.0f);
+        for (int s = 0; s < 4; ++s) {
+            float x[kIn];
+            for (int64_t i = 0; i < kIn; ++i) x[i] = unit_val(i, s, 5);
+            const auto a = pair_out(p.wu, p.wd, kU, x, 16.0), b = pair_out(u, d, width, x, 16.0);
+            for (size_t o = 0; o < a.size(); ++o) CHECK(std::fabs(a[o] - b[o]) <= 1e-9 * (1 + std::fabs(a[o])));
+        }
+    }
+    CkptWeight w = p.up;
+    CHECK(ckpt_narrow(&w, 0, kU + 1, &why) < 0);
+    CHECK(ckpt_narrow(&w, 0, 0, &why) < 0);
+    REQUIRE_EQ(ckpt_narrow(&w, 0, 80, &why), RAD_OK);
+    CHECK(ckpt_narrow(&w, 0, 40, &why) < 0);              /* once */
+    w.keep = std::make_shared<const std::vector<int32_t>>(std::vector<int32_t>(80, (int32_t)kU));
+    std::vector<float> f((size_t)kIn);
+    CHECK_EQ(ckpt_rows_f32(w, 0, 1, f.data(), &why), RAD_E_SHAPE);
+}
+
+TEST(an_experts_second_input_is_made_from_its_first_ones_rows) {
+    ExpertPair p;
+    REQUIRE(p.ok);
+    const std::string dir = fresh_dir(), stem = "blk.4.ffn_gate_up_exps.3";
+    std::vector<float> x0((size_t)(9 * kIn)), x1((size_t)(4 * kIn));
+    for (size_t i = 0; i < x0.size(); ++i) x0[i] = unit_val((int64_t)i / kIn, (int64_t)i % kIn, 9);
+    for (size_t i = 0; i < x1.size(); ++i) x1[i] = unit_val((int64_t)i / kIn, (int64_t)i % kIn, 4);
+    write_rows(dir + "/rows.r0." + stem + ".bin", kIn, 0, 1, x0);
+    write_rows(dir + "/rows.r1." + stem + ".bin", kIn, 0, 2, x1);
+    write_rows(dir + "/rows.r0.blk.4.ffn_gate_up_exps.8.bin", kIn, 128, 1, x0);
+    write_rows(dir + "/rows.r0.blk.4.ffn_gate_up_exps.9.bin", kIn, 0, 1, x0, 10);
+    write_file(dir + "/gram.r0." + stem + ".bin", "x");
+    CalibRowFiles rf;
+    std::string why;
+    REQUIRE_EQ(rf.open(dir, &why), RAD_OK);
+    std::vector<float> x;
+    int64_t n = 0;
+    REQUIRE_EQ(rf.read(stem, kIn, &x, &n, &why), RAD_OK);
+    CHECK_EQ(n, 13);
+    std::vector<float> want = x0;
+    want.insert(want.end(), x1.begin(), x1.end());
+    CHECK(x == want);                                     /* the values are exact in bf16 */
+    std::vector<float> none;
+    CHECK_EQ(rf.read("blk.4.ffn_gate_up_exps.4", kIn, &none, &n, &why), RAD_OK);
+    CHECK_EQ(n, 0);
+    CHECK_EQ(rf.read(stem, kIn + 1, &none, &n, &why), RAD_E_FORMAT);
+    CHECK_EQ(rf.read("blk.4.ffn_gate_up_exps.8", kIn, &none, &n, &why), RAD_E_FORMAT);   /* rotated */
+    CHECK_EQ(rf.read("blk.4.ffn_gate_up_exps.9", kIn, &none, &n, &why), RAD_E_FORMAT);   /* short */
+    CalibRowFiles empty;
+    CHECK(empty.open(fresh_dir(), &why) < 0);
+
+    /* Too few of its own: its layer's make up the number, its own first. */
+    const std::string print = rf.fingerprint();
+    std::vector<float> layer((size_t)(40 * kIn));
+    for (size_t i = 0; i < layer.size(); ++i) layer[i] = 100 + (float)(i / (size_t)kIn);
+    write_rows(dir + "/rows.r0.blk.4.ffn_gate_up_exps.bin", kIn, 0, 2, layer);
+    CalibRowFiles rl;
+    REQUIRE_EQ(rl.open(dir, &why), RAD_OK);
+    CHECK(rl.fingerprint() != print);
+    int64_t own = 0;
+    std::vector<float> t;
+    REQUIRE_EQ(rl.read_expert(stem, kIn, 33, &t, &n, &own, &why), RAD_OK);
+    CHECK_EQ(own, 13); CHECK_EQ(n, 33);
+    CHECK(std::equal(want.begin(), want.end(), t.begin()));
+    CHECK_EQ(t[(size_t)(13 * kIn)], 100.0f); CHECK_EQ(t[(size_t)(32 * kIn)], 138.0f);
+    REQUIRE_EQ(rl.read_expert(stem, kIn, 13, &t, &n, &own, &why), RAD_OK);
+    CHECK_EQ(n, 13);
+    REQUIRE_EQ(rl.read_expert("blk.4.ffn_gate_up_exps.4", kIn, 100, &t, &n, &own, &why), RAD_OK);
+    CHECK_EQ(own, 0); CHECK_EQ(n, 40);
+    REQUIRE_EQ(rf.read_expert("blk.4.ffn_gate_up_exps.4", kIn, 100, &t, &n, &own, &why), RAD_OK);
+    CHECK_EQ(n, 0);
+
+
+    CHECK(!expert_units_moved({ 0, 1, 2 }, 3));
+    CHECK(!expert_units_moved({ 0, 1, -1 }, 3));          /* the dead one was last already */
+    CHECK(expert_units_moved({ 0, 2, -1 }, 3));
+    CHECK(expert_units_moved({ 0, 1 }, 3));
+
+    std::vector<float> h;
+    const double c = 2.0;                                 /* low, so the clamp bends the values */
+    REQUIRE_EQ(expert_down_rows(p.up, x.data(), 13, c, &h, &why), RAD_OK);
+    REQUIRE_EQ((int64_t)h.size(), 13 * kU);
+    int64_t on = 0;
+    for (int64_t r = 0; r < 13; ++r)
+        for (int64_t u = 0; u < kU; ++u) {
+            double s = 0;
+            for (int64_t i = 0; i < kIn; ++i)
+                s += (double)x[(size_t)(r * kIn + i)] * p.wu[(size_t)(u * kIn + i)];
+            const double a = std::max(c * std::tanh(s / c), 0.0), got = h[(size_t)(r * kU + u)];
+            CHECK(std::fabs(got - a * a) <= 1e-5 * (1 + a * a));
+            on += got > 0;
+        }
+    CHECK(on > 100 && on < 13 * kU);
+    CHECK(expert_down_rows(p.up, x.data(), 13, 0.0, &h, &why) < 0);
 }

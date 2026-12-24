@@ -3274,16 +3274,17 @@ inline void MoeQ::calib_rows_experts(RadCtx* c_, const std::vector<int32_t>& off
     const uint8_t* es = bf16 ? nullptr : static_cast<const uint8_t*>(rad_buf_ptr(c_, w.eff.s));
     RowStager st(c_);
     std::vector<int64_t> src;
+    const bool down = calib_rows_expert_down();
     for (int64_t e = 0; e < ne; ++e) {
         const int64_t first = off[(size_t)e], n = off[(size_t)e + 1] - first;
         if (n <= 0) continue;
         src.resize((size_t)n);
         for (int64_t j = 0; j < n; ++j) src[(size_t)j] = r0 + tok[(size_t)(first + j)] / k;
         if (bf16) {
-            st.bf16(rows_e_dn[(size_t)e], ex, first, n, K, K);
+            if (down) st.bf16(rows_e_dn[(size_t)e], ex, first, n, K, K);
             st.bf16(rows_e_gu[(size_t)e], hx, 0, n, E, E, src.data());
         } else {
-            st.q8(rows_e_dn[(size_t)e], eq, es, first, n, K, RAD_SCALE_GROUP, RowCodes::FP8E4M3);
+            if (down) st.q8(rows_e_dn[(size_t)e], eq, es, first, n, K, RAD_SCALE_GROUP, RowCodes::FP8E4M3);
             st.q8(rows_e_gu[(size_t)e], hqq, hqs, 0, n, E, RAD_SCALE_GROUP, RowCodes::FP8E4M3, src.data());
         }
     }
@@ -3300,7 +3301,7 @@ inline bool MoeQ::calib_rows_write(const char* dir, int rank) const {
         for (size_t e = 0; e < rows_e_dn.size(); ++e) {
             char what[256];
             std::snprintf(what, sizeof what, "%s.%lld", gram_dn_stem, (long long)(c.expert_base + (int64_t)e));
-            ok = rows_e_dn[e].write(dir, what, rank, gram_domain) && ok;
+            if (calib_rows_expert_down()) ok = rows_e_dn[e].write(dir, what, rank, gram_domain) && ok;
             std::snprintf(what, sizeof what, "%s.%lld", gram_gu_stem, (long long)(c.expert_base + (int64_t)e));
             ok = rows_e_gu[e].write(dir, what, rank, gram_domain) && ok;
         }
