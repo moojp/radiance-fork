@@ -1772,6 +1772,37 @@ TEST(a_checkpointed_write_resumes_and_keeps_its_finished_weights) {
     if (!diff.empty()) fprintf(stderr, "    resumed differs at %s\n", diff[0].c_str());
 }
 
+/* The weights one thread quantises alone are journaled as well: an expert layer is thousands of
+ * them, and a kill used to repeat every one. */
+TEST(a_resume_keeps_the_small_weights_too) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_s");
+    const std::string part = d / "s.rad";
+    int64_t done = 0, at = 0;
+    /* A size with several weights under it and one over: that one stops the write. */
+    for (int64_t bytes = 1024; bytes <= (int64_t)1 << 26; bytes *= 2) {
+        const std::string lim = std::to_string(bytes);
+        if (convert(w.ckpt, { "-o", part, "--recipe", w.recipe, "--large-f32-bytes", lim,
+                              "--checkpoint-at", "1", "--no-resume" }, nullptr) != 3) break;
+        const std::string j = tiny::read_text(part + ".journal");
+        int64_t n = 0;
+        for (size_t i = j.find("DONE "); i != std::string::npos; i = j.find("DONE ", i + 1)) ++n;
+        done = n; at = bytes;
+        if (n >= 3) break;
+    }
+    REQUIRE(done >= 3);
+    std::string log;
+    REQUIRE_EQ(convert(w.ckpt, { "-o", part, "--recipe", w.recipe, "--large-f32-bytes",
+                                 std::to_string(at), "--resume" }, &log), 0);
+    CHECK(log.find(std::to_string(done) + " weight(s) kept from the journal") != std::string::npos);
+    CHECK(!exists(part + ".journal"));
+    RadFile a, b;
+    REQUIRE_EQ(a.open(w.base.c_str()), RAD_OK);
+    REQUIRE_EQ(b.open(part.c_str()), RAD_OK);
+    CHECK(differing_weights(a, b).empty());
+}
+
 /* RAD_MAP_PAD weights resolve as trivial+padded and write cleanly through RadFileWriter via
  * ckpt_plane_rows (un-ruled as-is) and ckpt_rows_f32 (cast dtype=bf16), preserving source values
  * and zeroing the padded tail. */

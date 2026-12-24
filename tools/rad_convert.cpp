@@ -81,9 +81,9 @@ namespace {
 
 bool file_exists(const std::string& p) { std::ifstream f(p); return (bool)f; }
 
-/* ---- resumable writes: a journal of finished large weights beside the output ---------------
+/* ---- resumable writes: a journal of finished weights beside the output ---------------
  * Without it a kill throws away every finished expert, because begin() truncates. The journal
- * names each large weight after its planes are written, so the next run can keep those and
+ * names each quantised weight after its planes are on disk (small ones in batches), so the next run can keep those and
  * re-quantise only the unfinished remainder. It is deleted when finish() succeeds. */
 std::mutex g_journal_mu;
 
@@ -2023,7 +2023,7 @@ int main(int argc, char** argv) {
                 w.abort();
                 return 1;
             }
-            RAD_INFO("resume   %zu large weight(s) kept from the journal, the rest written",
+            RAD_INFO("resume   %zu weight(s) kept from the journal, the rest written",
                      jdone.size());
         } else {
             if (!journal_reset(jpath, "RADJOURNAL 1 " + jfp + " " + out + "\n"))
@@ -2206,8 +2206,10 @@ int main(int argc, char** argv) {
     }
     /* A journaled weight's planes are already at their offsets; mark them so finish()'s
      * completeness check counts them, and skip the trellis for them below. */
-    for (size_t i : large)
-        if (jdone.count(jobs[i].L->src.name)) {
+    std::vector<size_t> kept_small;
+    for (size_t i = 0; i < jobs.size() && !jdone.empty(); ++i)
+        if (jobs[i].L->rule && !jobs[i].re && jdone.count(jobs[i].L->src.name)) {
+            kept_small.push_back(i);
             if (w.mark_weight_done(jobs[i].idx) != RAD_OK) {
                 RAD_ERR("resume: cannot mark '%s' done", jobs[i].L->src.name.c_str());
                 w.abort();
@@ -2215,6 +2217,35 @@ int main(int argc, char** argv) {
             }
             written += jobs[i].bytes;
         }
+    if (!kept_small.empty()) {
+        const std::set<size_t> k(kept_small.begin(), kept_small.end());
+        small.erase(std::remove_if(small.begin(), small.end(),
+                                   [&](size_t i) { return k.count(i) > 0; }), small.end());
+    }
+    /* Small quantised weights are journaled in batches: one sync covers all that were finished
+     * before it, where one each would have thousands of experts wait on the disk. */
+    std::mutex small_mu;
+    std::vector<std::string> small_done;
+    std::atomic<int64_t> done_small{0};
+    auto journal_small = [&] {
+        std::vector<std::string> names;
+        { std::lock_guard<std::mutex> lk(small_mu); names.swap(small_done); }
+        if (names.empty() || in_place || jpath.empty()) return;
+        std::string text;
+        for (const std::string& n : names) text += "DONE " + n + "\n";
+        if (w.sync() < 0 || !journal_write(jpath, text))
+            RAD_WARN("resume   %s cannot be written; a kill repeats %zu weight(s)", jpath.c_str(),
+                     names.size());
+    };
+    auto run_small = [&](size_t i) -> int {
+        const int st = run_job(jobs[i]);
+        if (st >= 0 && jobs[i].L->rule && !jobs[i].re) {
+            std::lock_guard<std::mutex> lk(small_mu);
+            small_done.push_back(jobs[i].L->src.name);
+            ++done_small;
+        }
+        return st;
+    };
     std::atomic<int64_t> done_large{0}, skipped_large{0};
     std::atomic<bool> beat_stop{false};
     const auto beat_t0 = std::chrono::steady_clock::now();
@@ -2227,8 +2258,10 @@ int main(int argc, char** argv) {
             const auto sec = (long long)std::chrono::duration<double>(
                                  std::chrono::steady_clock::now() - beat_t0).count();
             std::fprintf(stderr, "rad-convert: progress %lld/%zu large weights complete, %lld "
-                                 "resumed, %llds\n", (long long)done_large.load(), large.size(),
-                                 (long long)skipped_large.load(), sec);
+                                 "resumed, %llds; %lld small\n", (long long)done_large.load(),
+                                 large.size(), (long long)skipped_large.load(), sec,
+                                 (long long)done_small.load());
+            journal_small();
             std::fflush(stderr);
         }
     });
@@ -2246,18 +2279,19 @@ int main(int argc, char** argv) {
         RAD_INFO("gpu pipeline: %zu trellis job(s), %zu other job(s), %d preferred device "
                  "worker(s)", device_small.size(), host_small.size(), gpu_workers);
         failed.store(convert_run_queues(device_small, host_small, gpu_workers,
-                                        [&](size_t i) { return run_job(jobs[i]); }));
+                                        run_small));
     } else {
 #pragma omp parallel for schedule(dynamic, 1)
         for (size_t i = 0; i < small.size(); ++i) {
             if (failed.load(std::memory_order_relaxed) != RAD_OK) continue;
-            const int st = run_job(jobs[small[i]]);
+            const int st = run_small(small[i]);
             if (st < 0) {
                 int ok = RAD_OK;
                 failed.compare_exchange_strong(ok, st);
             }
         }
     }
+    journal_small();
     {
         /* With the quantisers on cards (--gpus), large weights run one per card. A Hessian
          * chunk is one row window of a card's free VRAM, so it is split across cards; each
