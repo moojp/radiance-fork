@@ -124,6 +124,10 @@ struct Engine::Rank {
         float*                       stage[2] = {};
         int                          stage_wr = 0;
         std::vector<RoutePriorLayer> layers;
+        /* Softmax router prior (RADIANCE_SOFTMAX_ROUTE_PRIOR): device-side float[n_expert]
+         * buffers owned here and looked up from libr4d by router weight pointer. */
+        std::vector<void*>           owned_dptrs;
+        std::vector<const void*>     registered_keys;
     };
     RoutePriorState route_prior;
     /* The card's step state (sched/advance.h): one StepSlot per scheduler slot, and the sorted
@@ -205,6 +209,8 @@ struct TpCardPause {
 
 struct GenSampling;
 /* Shared bring-up and runtime helpers used across engine*.cpp. */
+void softmax_route_prior_register(const void* router_w_dptr, const float* prior_dptr);
+void softmax_route_prior_unregister(const void* router_w_dptr);
 int sync_dev_events(const std::vector<RadEvent>& ev, const std::vector<int>& dev);
 int64_t lockable_bytes(int64_t still, int64_t margin, std::string* limit);
 int     declare_ring_windows(KVManager& kv, const Program& prog);

@@ -95,6 +95,9 @@ std::map<int, int>                          g_tp_pause;
 std::map<int, std::unique_ptr<CardGate>>    g_tp_card_gate;
 thread_local int                            t_tp_step_lock_depth = 0;
 
+std::mutex                                  g_sm_rp_mu;
+std::unordered_map<const void*, const float*> g_sm_rp_map;
+
 std::vector<int> sorted_unique_cards(const std::vector<int>& cards) {
     std::vector<int> sorted = cards;
     std::sort(sorted.begin(), sorted.end());
@@ -104,6 +107,29 @@ std::vector<int> sorted_unique_cards(const std::vector<int>& cards) {
 }
 
 bool tp_step_lock_held() { return t_tp_step_lock_depth > 0; }
+
+void softmax_route_prior_register(const void* router_w_dptr, const float* prior_dptr) {
+    if (!router_w_dptr || !prior_dptr) return;
+    std::lock_guard<std::mutex> lk(g_sm_rp_mu);
+    g_sm_rp_map[router_w_dptr] = prior_dptr;
+}
+
+void softmax_route_prior_unregister(const void* router_w_dptr) {
+    if (!router_w_dptr) return;
+    std::lock_guard<std::mutex> lk(g_sm_rp_mu);
+    g_sm_rp_map.erase(router_w_dptr);
+}
+
+}  /* namespace rad */
+
+extern "C" __attribute__((visibility("default")))
+const float* rad_softmax_route_prior_lookup(const void* router_w_dptr) {
+    std::lock_guard<std::mutex> lk(rad::g_sm_rp_mu);
+    auto it = rad::g_sm_rp_map.find(router_w_dptr);
+    return it != rad::g_sm_rp_map.end() ? it->second : nullptr;
+}
+
+namespace rad {
 
 void tp_gate_add(const std::vector<int>& cards) {
     const std::vector<int> sorted = sorted_unique_cards(cards);
@@ -1220,10 +1246,19 @@ Engine::~Engine() {
             if (r->route_prior.stage[k]) rad_dev_free(r->route_prior.stage[k], RAD_MEM_HOST_PINNED);
         }
         if (r->route_prior.enabled) {
-            RAD_INFO("ds41 route_prior: rank %d dynamic syncs=%llu layers_uploaded=%llu experts_flipped=%llu",
+            RAD_INFO("route_prior: rank %d dynamic syncs=%llu layers_uploaded=%llu experts_flipped=%llu",
                      r->index, (unsigned long long)r->route_prior.sync_calls,
                      (unsigned long long)r->route_prior.layers_uploaded,
                      (unsigned long long)r->route_prior.experts_flipped);
+        }
+        for (const void* k : r->route_prior.registered_keys)
+            softmax_route_prior_unregister(k);
+        r->route_prior.registered_keys.clear();
+        if (!r->route_prior.owned_dptrs.empty()) {
+            (void)rad_dev_set(r->device);
+            for (void* p : r->route_prior.owned_dptrs)
+                if (p) rad_dev_free(p, RAD_MEM_DEVICE);
+            r->route_prior.owned_dptrs.clear();
         }
     }
     /* The tiering summary, here for the same reason, and only for a dynamic plan. Its per-layer

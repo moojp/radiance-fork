@@ -3853,6 +3853,120 @@ int Engine::start() {
         }
     }
 
+    /* Optional HeatEngine-synced softmax router prior (RADIANCE_SOFTMAX_ROUTE_PRIOR /
+     * RADIANCE_SOFTMAX_HOST_PRIOR): allocates device float[n_expert] selection-only bias buffers
+     * keyed by router weight pointer (looked up in libr4d router_gemm_topk_scatter via
+     * rad_softmax_route_prior_lookup). Routing weights/probabilities stay strictly unbiased.
+     * Off unless env var is set. */
+    if (const char* sp_env = std::getenv("RADIANCE_SOFTMAX_ROUTE_PRIOR"); sp_env && sp_env[0]) {
+        const float vram_prior = std::strtof(sp_env, nullptr);
+        const char* hp_env = std::getenv("RADIANCE_SOFTMAX_HOST_PRIOR");
+        const float host_prior = (hp_env && hp_env[0]) ? std::strtof(hp_env, nullptr) : 0.0f;
+        const char* st_env = std::getenv("RADIANCE_SOFTMAX_ROUTE_PRIOR_STATIC");
+        const bool force_static = (st_env && st_env[0] && st_env[0] != '0');
+        if (vram_prior != 0.0f || host_prior != 0.0f) {
+            for (auto& r : ranks_) {
+                if (r->route_prior.enabled) continue;
+                RAD_TRY(rad_dev_set(r->device));
+                std::unordered_map<int64_t, int32_t> unit_of_key;
+                size_t n_vram = 0, n_host = 0, n_ssd = 0;
+                for (size_t ui = 0; ui < r->plan.units.size(); ++ui) {
+                    const MoveUnit& mu = r->plan.units[ui];
+                    if (mu.layer < 0 || mu.expert < 0) continue;
+                    const int64_t key = ((int64_t)mu.layer << 20) | (int64_t)mu.expert;
+                    auto it = unit_of_key.find(key);
+                    const Tier t = r->heat.enabled() ? r->heat.tier((int32_t)ui) : mu.tier;
+                    if (it == unit_of_key.end()) {
+                        unit_of_key[key] = (int32_t)ui;
+                    } else {
+                        const Tier prev_t = r->heat.enabled() ? r->heat.tier(it->second) : r->plan.units[(size_t)it->second].tier;
+                        if ((int)t < (int)prev_t) it->second = (int32_t)ui;
+                    }
+                }
+                for (const auto& kv : unit_of_key) {
+                    const Tier t = r->heat.enabled() ? r->heat.tier(kv.second) : r->plan.units[(size_t)kv.second].tier;
+                    if (t == Tier::VRAM) ++n_vram;
+                    else if (t == Tier::HostPinned || t == Tier::HostPageable) ++n_host;
+                    else ++n_ssd;
+                }
+                r->route_prior.vram_prior = vram_prior;
+                r->route_prior.host_prior = host_prior;
+                r->route_prior.layers.clear();
+                int64_t total_floats = 0;
+                size_t n_layers = 0;
+                for (size_t wi = 1; wi < r->program.weights.size(); ++wi) {
+                    const WeightInfo& w = r->program.weights[wi];
+                    if (w.decl.rank != 2) continue;
+                    if (w.name.find("ffn_gate_inp.weight") == std::string::npos) continue;
+                    if (w.name.find("shexp") != std::string::npos) continue;
+                    int layer = w.decl.group.layer;
+                    if (layer < 0 && w.name.starts_with("blk.")) {
+                        layer = std::atoi(w.name.c_str() + 4);
+                    }
+                    if (layer < 0) continue;
+                    const int64_t ne = w.decl.shape[0];
+                    if (ne <= 0 || ne > 4096) continue;
+                    void* wr_dptr = r->ctx.weight_ptr((rad_weight)wi);
+                    if (!wr_dptr) continue;
+                    std::vector<float> cur((size_t)ne, 0.0f);
+                    std::vector<int32_t> u_map((size_t)ne, -1);
+                    std::vector<uint8_t> t_map((size_t)ne, (uint8_t)Tier::SSD);
+                    int mapped = 0;
+                    for (int64_t e = 0; e < ne; ++e) {
+                        auto it = unit_of_key.find(((int64_t)layer << 20) | e);
+                        if (it == unit_of_key.end()) continue;
+                        const int32_t u = it->second;
+                        const Tier t = r->heat.enabled() ? r->heat.tier(u) : r->plan.units[(size_t)u].tier;
+                        u_map[(size_t)e] = u;
+                        t_map[(size_t)e] = (uint8_t)t;
+                        ++mapped;
+                        if (t == Tier::VRAM) cur[(size_t)e] = vram_prior;
+                        else if (t == Tier::HostPinned || t == Tier::HostPageable) cur[(size_t)e] = host_prior;
+                    }
+                    if (mapped == 0) continue;
+                    float* d_prior = static_cast<float*>(rad_dev_alloc(ne * (int64_t)sizeof(float), RAD_MEM_DEVICE));
+                    if (!d_prior) {
+                        RAD_WARN("softmax route_prior: rank %d OOM allocating prior for layer %d", r->index, layer);
+                        continue;
+                    }
+                    RAD_TRY(rad_memcpy_async(d_prior, cur.data(), ne * (int64_t)sizeof(float), r->ctx.stream()));
+                    RAD_TRY(rad_stream_sync(r->ctx.stream()));
+                    softmax_route_prior_register(wr_dptr, d_prior);
+                    r->route_prior.registered_keys.push_back(wr_dptr);
+                    r->route_prior.owned_dptrs.push_back(d_prior);
+                    ++n_layers;
+                    if (r->heat.enabled() && !force_static) {
+                        Rank::RoutePriorLayer rl;
+                        rl.layer = layer;
+                        rl.dptr = d_prior;
+                        rl.n_expert = (int32_t)ne;
+                        rl.stage_off = total_floats;
+                        rl.vram_prior = vram_prior;
+                        rl.base.assign((size_t)ne, 0.0f);
+                        rl.unit_of = std::move(u_map);
+                        rl.last_tier = std::move(t_map);
+                        total_floats += ne;
+                        r->route_prior.layers.push_back(std::move(rl));
+                    }
+                }
+                bool dyn_ok = false;
+                if (r->heat.enabled() && !force_static && total_floats > 0) {
+                    const int64_t stage_bytes = total_floats * (int64_t)sizeof(float);
+                    r->route_prior.stage[0] = static_cast<float*>(rad_dev_alloc(stage_bytes, RAD_MEM_HOST_PINNED));
+                    r->route_prior.stage[1] = static_cast<float*>(rad_dev_alloc(stage_bytes, RAD_MEM_HOST_PINNED));
+                    if (r->route_prior.stage[0] && r->route_prior.stage[1]) {
+                        r->route_prior.last_tier_epoch = r->heat.tier_epoch();
+                        r->route_prior.enabled = true;
+                        dyn_ok = true;
+                    }
+                }
+                RAD_INFO("softmax route_prior: rank %d mode=%s layers=%zu tracked=%zu (vram=%.4f host=%.4f; units VRAM=%zu HOST=%zu SSD=%zu)",
+                         r->index, dyn_ok ? "dynamic" : "static", n_layers, r->route_prior.layers.size(),
+                         vram_prior, host_prior, n_vram, n_host, n_ssd);
+            }
+        }
+    }
+
     /* ---- the loan: the cache's idle blocks, lent to the expert slab in place -----------------
      *
      * Here because it needs the cache's carve (the addresses) and the mover's compute stream
