@@ -707,10 +707,15 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
             const int kbase = k0 + mt * 16 + 8 * h;
             if constexpr (HEAD_DIM == 128 && GQA == 16 && I8) {
                 if (a.window < 0) {
-                    const int pyr_end = a.seqused_k[1];
-                    if (pyr_end > 64 && kbase >= 64 && kbase < pyr_end) {
+                    const int end_2x = a.seqused_k[3];
+                    if (end_2x > 64 && kbase >= 64 && kbase < end_2x) {
+                        const int end_8x = a.seqused_k[1];
+                        const int end_4x = a.seqused_k[2];
+                        const float bias = (kbase < end_8x) ? 3.0f
+                                         : (kbase < end_4x) ? 2.0f
+                                                            : 1.0f;
                         #pragma unroll
-                        for (int e = 0; e < 8; ++e) sc[e] += 2.0f; /* exact log2(4) for 4x TMU pyramid */
+                        for (int e = 0; e < 8; ++e) sc[e] += bias; /* exact log2(8/4/2) for 3-level TMU mipmap */
                     }
                 }
             }

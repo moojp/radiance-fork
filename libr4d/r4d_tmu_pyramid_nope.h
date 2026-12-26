@@ -38,7 +38,9 @@ constexpr int kRowBytes        = 2 * kHeadDim + 4; /* 260 B */
 constexpr int kSinkBlocks      = 4;                /* 64 tokens at 1x */
 constexpr int kProtectedBlocks = 128;              /* 2048 salient/needle tokens protected at 1x! */
 constexpr int kRecentBlocks    = 128;              /* 2048 recent tokens at 1x */
-constexpr int kDownFactor      = 4;                /* 4x TMU bilinear downsample on Far */
+constexpr int kDownFactor      = 4;                /* default single-level 4x downsample (mip=0) */
+constexpr int kNear2xSrcBlks   = 1024;             /* 16,384 tokens at 2x (+1.0f) */
+constexpr int kMid4xSrcBlks    = 3072;             /* 49,152 tokens at 4x (+2.0f); >64K at 8x (+3.0f) */
 
 typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
@@ -94,9 +96,18 @@ struct PyrLayerState {
     float*   d_sal_scores  = nullptr; /* shared across layers: [kQHeads * score_stride] */
     uint8_t* d_sal_mask    = nullptr; /* shared across layers: [max_blks] */
     int32_t* d_bt          = nullptr; /* [max_pyr_blks] = [0, 1, 2, ...] */
-    int32_t* d_su          = nullptr; /* [1] */
-    int32_t* d_built       = nullptr; /* [7]: [0]=n_groups/n_blocks, [1]=bt0_sig, [2]=n_protected, [3]=last_seq_len, [4]=mode(0=pass,1=pyr), [5]=score_stride, [6]=head_stride */
+    int32_t* d_su          = nullptr; /* [4]: [0]=total_tokens, [1]=end_8x, [2]=end_4x, [3]=end_2x */
+    int32_t* d_built       = nullptr; /* [10]: [0]=n_g8/n_blocks, [1]=bt0_sig, [2]=n_protected, [3]=last_seq_len, [4]=mode(0=pass,1=pyr), [5]=stage_blks(=score_stride), [6]=head_stride, [7]=n_g4, [8]=n_g2, [9]=mip_en */
 };
+
+static inline int pyr_mip_env() {
+    static const int v = [] {
+        const char* e = std::getenv("RADIANCE_TMU_PYR_MIP");
+        if (!e || !e[0]) return 1; /* default ON: 3-level 8x/4x/2x mipmap */
+        return (std::atoi(e) != 0) ? 1 : 0;
+    }();
+    return v;
+}
 
 static inline int pyr_min_ctx_env() {
     static const int v = [] {
@@ -126,7 +137,6 @@ static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
     static __half*  shared_stage_v = nullptr;
     static float*   shared_scores  = nullptr;
     static uint8_t* shared_mask    = nullptr;
-    static int shared_max_groups = 0;
     static int shared_max_blks   = 0;
 
     std::lock_guard<std::mutex> lk(mu);
@@ -140,7 +150,7 @@ static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
 
     auto it = states.find(kv_ptr);
     if (it != states.end() && it->second->max_pyr_blks >= need_blks &&
-        shared_max_groups >= need_groups && shared_max_blks >= need_src_blks) {
+        shared_max_blks >= need_src_blks) {
         it->second->d_stage_k    = shared_stage_k;
         it->second->d_stage_v    = shared_stage_v;
         it->second->d_sal_scores = shared_scores;
@@ -152,34 +162,29 @@ static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
         return it->second;
     }
 
-    if (shared_max_groups < need_groups) {
-        __half* new_sk = nullptr;
-        __half* new_sv = nullptr;
-        const size_t sb = (size_t)need_groups * kKvHeads * 64 * kHeadDim * sizeof(__half);
+    if (shared_max_blks < need_src_blks) {
+        __half*  new_sk = nullptr;
+        __half*  new_sv = nullptr;
+        float*   new_sc = nullptr;
+        uint8_t* new_mk = nullptr;
+        const size_t sb = (size_t)need_src_blks * kKvHeads * kBlockSize * kHeadDim * sizeof(__half);
         if (hipMalloc(&new_sk, sb) != hipSuccess ||
-            hipMalloc(&new_sv, sb) != hipSuccess) {
+            hipMalloc(&new_sv, sb) != hipSuccess ||
+            hipMalloc(&new_sc, (size_t)kQHeads * (size_t)need_src_blks * sizeof(float)) != hipSuccess ||
+            hipMalloc(&new_mk, (size_t)need_src_blks) != hipSuccess) {
             if (new_sk) (void)hipFree(new_sk);
             if (new_sv) (void)hipFree(new_sv);
-            return nullptr;
-        }
-        if (shared_stage_k) retired_ptrs.push_back(shared_stage_k);
-        if (shared_stage_v) retired_ptrs.push_back(shared_stage_v);
-        shared_stage_k    = new_sk;
-        shared_stage_v    = new_sv;
-        shared_max_groups = need_groups;
-    }
-    if (shared_max_blks < need_src_blks) {
-        float* new_sc   = nullptr;
-        uint8_t* new_mk = nullptr;
-        if (hipMalloc(&new_sc, (size_t)kQHeads * (size_t)need_src_blks * sizeof(float)) != hipSuccess ||
-            hipMalloc(&new_mk, (size_t)need_src_blks) != hipSuccess) {
             if (new_sc) (void)hipFree(new_sc);
             if (new_mk) (void)hipFree(new_mk);
             return nullptr;
         }
         (void)hipMemset(new_mk, 0, (size_t)need_src_blks);
-        if (shared_scores) retired_ptrs.push_back(shared_scores);
-        if (shared_mask)   retired_ptrs.push_back(shared_mask);
+        if (shared_stage_k) retired_ptrs.push_back(shared_stage_k);
+        if (shared_stage_v) retired_ptrs.push_back(shared_stage_v);
+        if (shared_scores)  retired_ptrs.push_back(shared_scores);
+        if (shared_mask)    retired_ptrs.push_back(shared_mask);
+        shared_stage_k  = new_sk;
+        shared_stage_v  = new_sv;
         shared_scores   = new_sc;
         shared_mask     = new_mk;
         shared_max_blks = need_src_blks;
@@ -196,8 +201,8 @@ static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
 
     if (hipMalloc(&new_pyr_kv, (size_t)cap * (size_t)kv_block_stride) != hipSuccess ||
         hipMalloc(&new_bt,     (size_t)cap * sizeof(int32_t)) != hipSuccess ||
-        hipMalloc(&new_su,     2 * sizeof(int32_t)) != hipSuccess ||
-        hipMalloc(&new_built,  7 * sizeof(int32_t)) != hipSuccess) {
+        hipMalloc(&new_su,     4 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&new_built,  10 * sizeof(int32_t)) != hipSuccess) {
         if (new_pyr_kv) (void)hipFree(new_pyr_kv);
         if (new_bt)     (void)hipFree(new_bt);
         if (new_su)     (void)hipFree(new_su);
@@ -221,7 +226,7 @@ static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
     st->d_sal_scores = shared_scores;
     st->d_sal_mask   = shared_mask;
 
-    int32_t h_built[7] = {0, 0, 0, 0, 0, shared_max_blks, (int32_t)kv_head_stride};
+    int32_t h_built[10] = {0, 0, 0, 0, 0, shared_max_blks, (int32_t)kv_head_stride, 0, 0, pyr_mip_env()};
     (void)hipMemcpy(st->d_built, h_built, sizeof(h_built), hipMemcpyHostToDevice);
     st->score_stride = shared_max_blks;
     std::vector<int32_t> h_bt(cap);
@@ -231,7 +236,39 @@ static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
     return st;
 }
 
-/* Kernel 1: Dequantize newly completed Far 4-block groups into shared 256B-aligned fp16 stage. */
+__device__ __forceinline__ void compute_mip_counts(
+    int far_blks, const int32_t* d_built, bool was_pyr, int mip_en,
+    int& n_g8, int& n_g4, int& n_g2,
+    int& prev_g8, int& prev_g4, int& prev_g2)
+{
+    if (!mip_en) {
+        n_g8 = 0; n_g4 = far_blks / 4; n_g2 = 0;
+        const bool reuse = was_pyr && d_built[0] == 0 && d_built[8] == 0 && d_built[7] <= n_g4;
+        prev_g8 = 0; prev_g4 = reuse ? d_built[7] : 0; prev_g2 = 0;
+        return;
+    }
+    if (was_pyr) {
+        const int pg8 = d_built[0], pg4 = d_built[7], pg2 = d_built[8];
+        const int used_84 = pg8 * 8 + pg4 * 4;
+        if (pg8 >= 0 && pg4 >= 0 && pg2 >= 0 && used_84 <= far_blks) {
+            const int cur_g2 = (far_blks - used_84) / 2;
+            if (cur_g2 >= pg2) {
+                n_g8 = pg8; n_g4 = pg4; n_g2 = cur_g2;
+                prev_g8 = pg8; prev_g4 = pg4; prev_g2 = pg2;
+                return;
+            }
+        }
+    }
+    const int src_8x = max(0, far_blks - kMid4xSrcBlks - kNear2xSrcBlks);
+    n_g8 = src_8x / 8;
+    const int rem8 = far_blks - n_g8 * 8;
+    const int src_4x = max(0, rem8 - kNear2xSrcBlks);
+    n_g4 = src_4x / 4;
+    n_g2 = (rem8 - n_g4 * 4) / 2;
+    prev_g8 = 0; prev_g4 = 0; prev_g2 = 0;
+}
+
+/* Kernel 1: Dequantize newly completed Far source blocks into shared fp16 stage. */
 __global__ __launch_bounds__(128) void tmu_pyr_dequant_k(
     const uint8_t* __restrict__ src_kv,
     const int32_t* __restrict__ bt,
@@ -248,18 +285,23 @@ __global__ __launch_bounds__(128) void tmu_pyr_dequant_k(
     if (seq_len < min_ctx) return;
     const int n_blocks = (seq_len + kBlockSize - 1) / kBlockSize;
     const int far_blks = n_blocks - kSinkBlocks - kRecentBlocks;
-    if (far_blks < kDownFactor) return;
-    const int n_groups = far_blks / kDownFactor;
+    if (far_blks < 2) return;
 
     const int bt0_sig = bt[0];
     const bool was_pyr = (d_built[4] == 1 && d_built[1] == bt0_sig);
-    const int prev = (was_pyr && d_built[0] <= n_groups) ? d_built[0] : 0;
-    if (prev >= n_groups) return;
+    int n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2;
+    compute_mip_counts(far_blks, d_built, was_pyr, d_built[9], n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2);
+    const int stage_blks = d_built[5];
+    if (stage_blks <= 0) return;
+
+    const int src_start = prev_g8 * 8 + prev_g4 * 4 + prev_g2 * 2;
+    const int src_end   = n_g8 * 8 + n_g4 * 4 + n_g2 * 2;
+    if (src_start >= src_end) return;
 
     const int d = (int)threadIdx.x;
     const int wg = (int)blockIdx.x;
 
-    if (prev == 0 && wg == 0) {
+    if (src_start == 0 && wg == 0) {
         for (int sb = 0; sb < kSinkBlocks; ++sb) {
             const uint8_t* s_ptr = src_kv + (size_t)bt[sb] * (size_t)blk_stride;
             uint8_t* d_ptr = dst_pyr_kv + (size_t)sb * (size_t)blk_stride;
@@ -267,28 +309,24 @@ __global__ __launch_bounds__(128) void tmu_pyr_dequant_k(
         }
     }
 
-    for (int g = prev + wg; g < n_groups; g += (int)gridDim.x) {
-        const int src_b0 = kSinkBlocks + g * kDownFactor;
+    for (int off_blk = src_start + wg; off_blk < src_end; off_blk += (int)gridDim.x) {
+        const uint8_t* blk_ptr = src_kv + (size_t)bt[kSinkBlocks + off_blk] * (size_t)blk_stride;
         for (int kvh = 0; kvh < kKvHeads; ++kvh) {
-            __half* sk = d_stage_k + ((size_t)g * kKvHeads + kvh) * 64 * kHeadDim;
-            __half* sv = d_stage_v + ((size_t)g * kKvHeads + kvh) * 64 * kHeadDim;
-            for (int sub = 0; sub < kDownFactor; ++sub) {
-                const uint8_t* h_ptr = src_kv + (size_t)bt[src_b0 + sub] * (size_t)blk_stride
-                                              + (size_t)kvh * (size_t)head_stride;
-                for (int t = 0; t < kBlockSize; ++t) {
-                    const uint8_t* row = h_ptr + (size_t)t * kRowBytes;
-                    const float ks = f16_bits_to_f32(*(const uint16_t*)(row + 256));
-                    const float vs = f16_bits_to_f32(*(const uint16_t*)(row + 258));
-                    const int tok = sub * kBlockSize + t;
-                    sk[(size_t)tok * kHeadDim + d] = __float2half_rn((float)(int8_t)row[d] * ks);
-                    sv[(size_t)tok * kHeadDim + d] = __float2half_rn((float)(int8_t)row[kHeadDim + d] * vs);
-                }
+            __half* sk = d_stage_k + ((size_t)kvh * (size_t)stage_blks + (size_t)off_blk) * kBlockSize * kHeadDim;
+            __half* sv = d_stage_v + ((size_t)kvh * (size_t)stage_blks + (size_t)off_blk) * kBlockSize * kHeadDim;
+            const uint8_t* h_ptr = blk_ptr + (size_t)kvh * (size_t)head_stride;
+            for (int t = 0; t < kBlockSize; ++t) {
+                const uint8_t* row = h_ptr + (size_t)t * kRowBytes;
+                const float ks = f16_bits_to_f32(*(const uint16_t*)(row + 256));
+                const float vs = f16_bits_to_f32(*(const uint16_t*)(row + 258));
+                sk[(size_t)t * kHeadDim + d] = __float2half_rn((float)(int8_t)row[d] * ks);
+                sv[(size_t)t * kHeadDim + d] = __float2half_rn((float)(int8_t)row[kHeadDim + d] * vs);
             }
         }
     }
 }
 
-/* Kernel 2: RDNA 4 TMU hardware RGBA16F 4x bilinear downsample (1 wave32, zero LDS/barriers!). */
+/* Kernel 2: RDNA 4 TMU hardware RGBA16F 8x/4x/2x bilinear downsample (1 wave32, zero LDS/barriers!). */
 __global__ __launch_bounds__(32) void tmu_pyr_sample4x_k(
     const int32_t* __restrict__ bt,
     const int32_t* __restrict__ seqused,
@@ -305,27 +343,51 @@ __global__ __launch_bounds__(32) void tmu_pyr_sample4x_k(
     if (seq_len < min_ctx) return;
     const int n_blocks = (seq_len + kBlockSize - 1) / kBlockSize;
     const int far_blks = n_blocks - kSinkBlocks - kRecentBlocks;
-    if (far_blks < kDownFactor) return;
-    const int n_groups = far_blks / kDownFactor;
+    if (far_blks < 2) return;
 
     const int bt0_sig = bt[0];
     const bool was_pyr = (d_built[4] == 1 && d_built[1] == bt0_sig);
-    const int prev = (was_pyr && d_built[0] <= n_groups) ? d_built[0] : 0;
-    if (prev >= n_groups) return;
+    int n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2;
+    compute_mip_counts(far_blks, d_built, was_pyr, d_built[9], n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2);
+    const int stage_blks = d_built[5];
+    if (stage_blks <= 0) return;
+
+    const int todo_8 = n_g8 - prev_g8;
+    const int todo_4 = n_g4 - prev_g4;
+    const int todo_2 = n_g2 - prev_g2;
+    const int total_todo = todo_8 + todo_4 + todo_2;
+    if (total_todo <= 0) return;
 
     const int tx = (int)threadIdx.x; /* 0..31: each lane owns one RGBA16F texel (4 dims) */
     Samp4 samp_pod = make_gfx12_sampler_linear_unnorm();
     u32x4 samp = {samp_pod.s[0], samp_pod.s[1], samp_pod.s[2], samp_pod.s[3]};
 
-    for (int g = prev + (int)blockIdx.x; g < n_groups; g += (int)gridDim.x) {
-        const int dst_b = kSinkBlocks + g;
+    for (int idx = (int)blockIdx.x; idx < total_todo; idx += (int)gridDim.x) {
+        int factor, dst_b, off_blk;
+        if (idx < todo_8) {
+            const int g = prev_g8 + idx;
+            factor  = 8;
+            dst_b   = kSinkBlocks + g;
+            off_blk = g * 8;
+        } else if (idx < todo_8 + todo_4) {
+            const int g = prev_g4 + (idx - todo_8);
+            factor  = 4;
+            dst_b   = kSinkBlocks + n_g8 + g;
+            off_blk = n_g8 * 8 + g * 4;
+        } else {
+            const int g = prev_g2 + (idx - todo_8 - todo_4);
+            factor  = 2;
+            dst_b   = kSinkBlocks + n_g8 + n_g4 + g;
+            off_blk = n_g8 * 8 + n_g4 * 4 + g * 2;
+        }
         uint8_t* dst_blk = dst_pyr_kv + (size_t)dst_b * (size_t)blk_stride;
+        const uint32_t tex_h = (uint32_t)(factor * kBlockSize);
 
         for (int kvh = 0; kvh < kKvHeads; ++kvh) {
-            const __half* sk = d_stage_k + ((size_t)g * kKvHeads + kvh) * 64 * kHeadDim;
-            const __half* sv = d_stage_v + ((size_t)g * kKvHeads + kvh) * 64 * kHeadDim;
-            Srd8 srd_k_pod = make_gfx12_rgba16f_srd(sk, kHeadDim / 4, 64, kHeadDim / 4);
-            Srd8 srd_v_pod = make_gfx12_rgba16f_srd(sv, kHeadDim / 4, 64, kHeadDim / 4);
+            const __half* sk = d_stage_k + ((size_t)kvh * (size_t)stage_blks + (size_t)off_blk) * kBlockSize * kHeadDim;
+            const __half* sv = d_stage_v + ((size_t)kvh * (size_t)stage_blks + (size_t)off_blk) * kBlockSize * kHeadDim;
+            Srd8 srd_k_pod = make_gfx12_rgba16f_srd(sk, kHeadDim / 4, tex_h, kHeadDim / 4);
+            Srd8 srd_v_pod = make_gfx12_rgba16f_srd(sv, kHeadDim / 4, tex_h, kHeadDim / 4);
             alignas(32) u32x8 srd_k = {srd_k_pod.w[0], srd_k_pod.w[1], srd_k_pod.w[2], srd_k_pod.w[3],
                                        srd_k_pod.w[4], srd_k_pod.w[5], srd_k_pod.w[6], srd_k_pod.w[7]};
             alignas(32) u32x8 srd_v = {srd_v_pod.w[0], srd_v_pod.w[1], srd_v_pod.w[2], srd_v_pod.w[3],
@@ -335,21 +397,46 @@ __global__ __launch_bounds__(32) void tmu_pyr_sample4x_k(
 
             uint8_t* dst_h = dst_blk + (size_t)kvh * (size_t)head_stride;
             for (int t = 0; t < kBlockSize; ++t) {
-                const float y0 = (float)(t * 4) + 1.0f;
-                const float y1 = (float)(t * 4) + 3.0f;
-                f32x4 k01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tx + 0.5f, y0, tex_k, samp, true, 0, 0);
-                f32x4 k23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tx + 0.5f, y1, tex_k, samp, true, 0, 0);
-                f32x4 v01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tx + 0.5f, y0, tex_v, samp, true, 0, 0);
-                f32x4 v23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tx + 0.5f, y1, tex_v, samp, true, 0, 0);
+                f32x4 ksum, vsum;
+                const float fx = (float)tx + 0.5f;
+                if (factor == 2) {
+                    const float y0 = (float)(t * 2) + 1.0f;
+                    ksum = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, y0, tex_k, samp, true, 0, 0);
+                    vsum = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, y0, tex_v, samp, true, 0, 0);
+                } else if (factor == 4) {
+                    const float y0 = (float)(t * 4) + 1.0f;
+                    const float y1 = (float)(t * 4) + 3.0f;
+                    f32x4 k01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, y0, tex_k, samp, true, 0, 0);
+                    f32x4 k23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, y1, tex_k, samp, true, 0, 0);
+                    f32x4 v01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, y0, tex_v, samp, true, 0, 0);
+                    f32x4 v23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, y1, tex_v, samp, true, 0, 0);
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        ksum[c] = 0.5f * (k01[c] + k23[c]);
+                        vsum[c] = 0.5f * (v01[c] + v23[c]);
+                    }
+                } else {
+                    const float yb = (float)(t * 8);
+                    f32x4 k01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, yb + 1.0f, tex_k, samp, true, 0, 0);
+                    f32x4 k23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, yb + 3.0f, tex_k, samp, true, 0, 0);
+                    f32x4 k45 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, yb + 5.0f, tex_k, samp, true, 0, 0);
+                    f32x4 k67 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, yb + 7.0f, tex_k, samp, true, 0, 0);
+                    f32x4 v01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, yb + 1.0f, tex_v, samp, true, 0, 0);
+                    f32x4 v23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, yb + 3.0f, tex_v, samp, true, 0, 0);
+                    f32x4 v45 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, yb + 5.0f, tex_v, samp, true, 0, 0);
+                    f32x4 v67 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, fx, yb + 7.0f, tex_v, samp, true, 0, 0);
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        ksum[c] = 0.25f * ((k01[c] + k23[c]) + (k45[c] + k67[c]));
+                        vsum[c] = 0.25f * ((v01[c] + v23[c]) + (v45[c] + v67[c]));
+                    }
+                }
 
-                float fk[4], fv[4];
                 float max_k = 0.0f, max_v = 0.0f;
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
-                    fk[c] = 0.5f * (k01[c] + k23[c]);
-                    fv[c] = 0.5f * (v01[c] + v23[c]);
-                    max_k = fmaxf(max_k, fabsf(fk[c]));
-                    max_v = fmaxf(max_v, fabsf(fv[c]));
+                    max_k = fmaxf(max_k, fabsf(ksum[c]));
+                    max_v = fmaxf(max_v, fabsf(vsum[c]));
                 }
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {
@@ -364,8 +451,8 @@ __global__ __launch_bounds__(32) void tmu_pyr_sample4x_k(
                 uint32_t pk = 0u, pv = 0u;
                 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
-                    const uint32_t qk = (uint32_t)(uint8_t)(int8_t)max(-127, min(127, (int)rintf(fk[c] * inv_ks)));
-                    const uint32_t qv = (uint32_t)(uint8_t)(int8_t)max(-127, min(127, (int)rintf(fv[c] * inv_vs)));
+                    const uint32_t qk = (uint32_t)(uint8_t)(int8_t)max(-127, min(127, (int)rintf(ksum[c] * inv_ks)));
+                    const uint32_t qv = (uint32_t)(uint8_t)(int8_t)max(-127, min(127, (int)rintf(vsum[c] * inv_vs)));
                     pk |= (qk << (c * 8));
                     pv |= (qv << (c * 8));
                 }
@@ -399,10 +486,13 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_score_k(
     if (seq_len < min_ctx) return;
     const int n_blocks = (seq_len + kBlockSize - 1) / kBlockSize;
     const int far_blks = n_blocks - kSinkBlocks - kRecentBlocks;
-    if (far_blks < kDownFactor) return;
+    if (far_blks < 2) return;
     const bool was_pyr = (d_built[4] == 1 && d_built[1] == bt[0]);
-    const int n_groups = far_blks / kDownFactor;
-    const bool need_salient = (!was_pyr || d_built[2] <= 0 || n_groups != d_built[0] ||
+    int n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2;
+    compute_mip_counts(far_blks, d_built, was_pyr, d_built[9], n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2);
+    const int n_far_src = n_g8 * 8 + n_g4 * 4 + n_g2 * 2;
+    const bool need_salient = (!was_pyr || d_built[2] <= 0 ||
+                               n_g8 != prev_g8 || n_g4 != prev_g4 || n_g2 != prev_g2 ||
                                seq_len < d_built[3] || (seq_len - d_built[3]) > 16);
     if (!need_salient) return;
     const int score_stride = d_built[5];
@@ -411,7 +501,7 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_score_k(
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
     const int wave = tid >> 5;
-    const int n_far_end = kSinkBlocks + (far_blks / kDownFactor) * kDownFactor;
+    const int n_far_end = kSinkBlocks + n_far_src;
 
     /* Load all 32 Q heads of row 0 into LDS (32 * 128 * 4B = 16 KB) */
     __shared__ float s_q[kQHeads][kHeadDim];
@@ -470,11 +560,15 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_pack_k(
     if (seq_len < min_ctx) return;
     const int n_blocks = (seq_len + kBlockSize - 1) / kBlockSize;
     const int far_blks = n_blocks - kSinkBlocks - kRecentBlocks;
-    if (far_blks < kDownFactor) return;
+    if (far_blks < 2) return;
     const int tid = (int)threadIdx.x;
-    const int n_groups  = far_blks / kDownFactor;
     const bool was_pyr = (d_built[4] == 1 && d_built[1] == bt[0]);
-    const bool need_salient = (!was_pyr || d_built[2] <= 0 || n_groups != d_built[0] ||
+    int n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2;
+    compute_mip_counts(far_blks, d_built, was_pyr, d_built[9], n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2);
+    const int n_far_src = n_g8 * 8 + n_g4 * 4 + n_g2 * 2;
+    const int n_far_dst = n_g8 + n_g4 + n_g2;
+    const bool need_salient = (!was_pyr || d_built[2] <= 0 ||
+                               n_g8 != prev_g8 || n_g4 != prev_g4 || n_g2 != prev_g2 ||
                                seq_len < d_built[3] || (seq_len - d_built[3]) > 16);
     if (!need_salient) return;
     const int score_stride = d_built[5];
@@ -482,7 +576,7 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_pack_k(
     if (score_stride <= 0 || head_stride <= 0 || head_stride * kKvHeads > blk_stride) return;
 
     const int start_d = kSinkBlocks;
-    const int end_d   = kSinkBlocks + n_groups * kDownFactor;
+    const int end_d   = kSinkBlocks + n_far_src;
     const int h       = tid >> 3; /* 0..31: Q head */
     const int sub     = tid & 7;  /* 0..7: 8 threads per head */
     const float* h_scores = d_sal_scores + (size_t)h * (size_t)score_stride;
@@ -661,7 +755,7 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_pack_k(
     __syncthreads();
 
     /* Copy each KV head independently from its own salient block list */
-    const int dst_prot0 = kSinkBlocks + n_groups;
+    const int dst_prot0 = kSinkBlocks + n_far_dst;
     for (int p = 0; p < s_out_n; ++p) {
         for (int kvh = 0; kvh < kKvHeads; ++kvh) {
             const uint8_t* s_ptr = src_kv + (size_t)bt[s_picks[kvh][p]] * (size_t)blk_stride
@@ -687,7 +781,7 @@ __global__ __launch_bounds__(128) void tmu_pyr_copy_recent_k(
     const int seq_len = seqused[0];
     const int n_blocks = (seq_len + kBlockSize - 1) / kBlockSize;
     const int far_blks = n_blocks - kSinkBlocks - kRecentBlocks;
-    if (seq_len < min_ctx || far_blks < kDownFactor) {
+    if (seq_len < min_ctx || far_blks < 2) {
         /* Incremental passthrough: copy all blocks once, then only the last 3 active blocks! */
         const int bt0_sig = (n_blocks > 0) ? bt[0] : -1;
         const bool was_pass = (d_built[4] == 0 && d_built[1] == bt0_sig &&
@@ -705,20 +799,27 @@ __global__ __launch_bounds__(128) void tmu_pyr_copy_recent_k(
             d_built[2] = 0;
             d_built[3] = seq_len;
             d_built[4] = 0;
+            d_built[7] = 0;
+            d_built[8] = 0;
             d_su[0] = seq_len;
             d_su[1] = 0;
+            d_su[2] = 0;
+            d_su[3] = 0;
         }
         return;
     }
 
-    const int n_groups  = far_blks / kDownFactor;
-    const int rem_far   = far_blks - n_groups * kDownFactor;
+    const bool was_pyr = (d_built[4] == 1 && d_built[1] == bt[0]);
+    int n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2;
+    compute_mip_counts(far_blks, d_built, was_pyr, d_built[9], n_g8, n_g4, n_g2, prev_g8, prev_g4, prev_g2);
+    const int n_far_src = n_g8 * 8 + n_g4 * 4 + n_g2 * 2;
+    const int n_far_dst = n_g8 + n_g4 + n_g2;
+    const int rem_far   = far_blks - n_far_src;
     const int tail_cnt  = rem_far + kRecentBlocks;
     const int n_prot    = d_built[2];
-    const int src_tail0 = kSinkBlocks + n_groups * kDownFactor;
-    const int dst_tail0 = kSinkBlocks + n_groups + n_prot;
-    const bool was_pyr  = (d_built[4] == 1 && d_built[1] == bt[0]);
-    const bool full_tail = (!was_pyr || n_groups != d_built[0] ||
+    const int src_tail0 = kSinkBlocks + n_far_src;
+    const int dst_tail0 = kSinkBlocks + n_far_dst + n_prot;
+    const bool full_tail = (!was_pyr || n_g8 != prev_g8 || n_g4 != prev_g4 || n_g2 != prev_g2 ||
                             seq_len < d_built[3] || (seq_len - d_built[3]) > 16);
     const int start_i   = full_tail ? 0 : max(0, tail_cnt - 3);
 
@@ -729,14 +830,18 @@ __global__ __launch_bounds__(128) void tmu_pyr_copy_recent_k(
     }
 
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        d_built[0] = n_groups;
+        d_built[0] = n_g8;
         d_built[1] = bt[0];
         d_built[3] = seq_len;
         d_built[4] = 1;
+        d_built[7] = n_g4;
+        d_built[8] = n_g2;
         const int total_blks = dst_tail0 + tail_cnt;
         const int tail_pad = n_blocks * kBlockSize - seq_len;
         d_su[0] = total_blks * kBlockSize - tail_pad;
-        d_su[1] = (kSinkBlocks + n_groups) * kBlockSize;
+        d_su[1] = (kSinkBlocks + n_g8) * kBlockSize;
+        d_su[2] = (kSinkBlocks + n_g8 + n_g4) * kBlockSize;
+        d_su[3] = (kSinkBlocks + n_g8 + n_g4 + n_g2) * kBlockSize;
     }
 }
 
