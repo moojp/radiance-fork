@@ -95,7 +95,7 @@ struct PyrLayerState {
     uint8_t* d_sal_mask    = nullptr; /* shared across layers: [max_blks] */
     int32_t* d_bt          = nullptr; /* [max_pyr_blks] = [0, 1, 2, ...] */
     int32_t* d_su          = nullptr; /* [1] */
-    int32_t* d_built       = nullptr; /* [6]: [0]=n_groups/n_blocks, [1]=bt0_sig, [2]=n_protected, [3]=last_seq_len, [4]=mode(0=pass,1=pyr), [5]=score_stride */
+    int32_t* d_built       = nullptr; /* [7]: [0]=n_groups/n_blocks, [1]=bt0_sig, [2]=n_protected, [3]=last_seq_len, [4]=mode(0=pass,1=pyr), [5]=score_stride, [6]=head_stride */
 };
 
 static inline int pyr_min_ctx_env() {
@@ -197,7 +197,7 @@ static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
     if (hipMalloc(&new_pyr_kv, (size_t)cap * (size_t)kv_block_stride) != hipSuccess ||
         hipMalloc(&new_bt,     (size_t)cap * sizeof(int32_t)) != hipSuccess ||
         hipMalloc(&new_su,     2 * sizeof(int32_t)) != hipSuccess ||
-        hipMalloc(&new_built,  6 * sizeof(int32_t)) != hipSuccess) {
+        hipMalloc(&new_built,  7 * sizeof(int32_t)) != hipSuccess) {
         if (new_pyr_kv) (void)hipFree(new_pyr_kv);
         if (new_bt)     (void)hipFree(new_bt);
         if (new_su)     (void)hipFree(new_su);
@@ -221,7 +221,7 @@ static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
     st->d_sal_scores = shared_scores;
     st->d_sal_mask   = shared_mask;
 
-    int32_t h_built[6] = {0, 0, 0, 0, 0, shared_max_blks};
+    int32_t h_built[7] = {0, 0, 0, 0, 0, shared_max_blks, (int32_t)kv_head_stride};
     (void)hipMemcpy(st->d_built, h_built, sizeof(h_built), hipMemcpyHostToDevice);
     st->score_stride = shared_max_blks;
     std::vector<int32_t> h_bt(cap);
@@ -478,7 +478,8 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_pack_k(
                                seq_len < d_built[3] || (seq_len - d_built[3]) > 16);
     if (!need_salient) return;
     const int score_stride = d_built[5];
-    if (score_stride <= 0) return;
+    const long head_stride = (long)d_built[6];
+    if (score_stride <= 0 || head_stride <= 0 || head_stride * kKvHeads > blk_stride) return;
 
     const int start_d = kSinkBlocks;
     const int end_d   = kSinkBlocks + n_groups * kDownFactor;
@@ -490,7 +491,8 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_pack_k(
     __shared__ int   s_i[256];
     __shared__ int   s_top1[kQHeads];
     __shared__ int   s_top2[kQHeads];
-    __shared__ int   s_out_n, s_picks[kProtectedBlocks];
+    __shared__ int   s_top3[kQHeads];
+    __shared__ int   s_out_n, s_picks[kKvHeads][kProtectedBlocks];
 
     /* Pass 1: exact Top-1 block per Q head */
     float v1 = -1e30f;
@@ -540,49 +542,134 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_pack_k(
     if (sub == 0) s_top2[h] = s_i[tid];
     __syncthreads();
 
+    /* Pass 3: exact Top-3 block per Q head, excluding Top-1 and Top-2 dilation windows */
+    const int b2 = s_top2[h];
+    float v3 = -1e30f;
+    int   i3 = -1;
+    for (int b = start_d + sub; b < end_d; b += 8) {
+        if (b >= b1 - 1 && b <= b1 + 1) continue;
+        if (b2 >= 0 && b >= b2 - 1 && b <= b2 + 1) continue;
+        const float sc = h_scores[b];
+        if (sc > v3) { v3 = sc; i3 = b; }
+    }
+    s_v[tid] = v3; s_i[tid] = i3;
+    __syncthreads();
+    for (int off = 4; off > 0; off >>= 1) {
+        if (sub < off) {
+            const float ov = s_v[tid + off];
+            const int   oi = s_i[tid + off];
+            if (oi >= 0 && (s_i[tid] < 0 || ov > s_v[tid] || (ov == s_v[tid] && oi < s_i[tid]))) {
+                s_v[tid] = ov;
+                s_i[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (sub == 0) s_top3[h] = s_i[tid];
+    __syncthreads();
+
     if (tid == 0) {
-        for (int qh = 0; qh < kQHeads; ++qh) {
-            const int p1 = s_top1[qh];
-            if (p1 >= start_d && p1 < end_d) {
-                d_sal_mask[p1] |= 1u;
-                if (p1 > start_d)   d_sal_mask[p1 - 1] |= 1u;
-                if (p1 + 1 < end_d) d_sal_mask[p1 + 1] |= 1u;
-            }
-            const int p2 = s_top2[qh];
-            if (p2 >= start_d && p2 < end_d) {
-                d_sal_mask[p2] |= 2u;
-                if (p2 > start_d)   d_sal_mask[p2 - 1] |= 2u;
-                if (p2 + 1 < end_d) d_sal_mask[p2 + 1] |= 2u;
-            }
-        }
-        int out_n = 0;
-        /* All 32 heads' Top-1 + dilation first (guaranteed <= 96 <= 128!) */
-        for (int b = start_d; b < end_d; ++b) {
-            if (d_sal_mask[b] & 1u) {
-                if (out_n < kProtectedBlocks) s_picks[out_n++] = b;
-            }
-        }
-        /* Fill remaining capacity with Top-2 + dilation and clear d_sal_mask */
-        for (int b = start_d; b < end_d; ++b) {
-            const uint8_t m = d_sal_mask[b];
-            if (m) {
-                d_sal_mask[b] = 0;
-                if ((m & 1u) == 0u && (m & 2u) != 0u && out_n < kProtectedBlocks) {
-                    s_picks[out_n++] = b;
+        int cnt_kvh[kKvHeads] = {0, 0};
+        for (int kvh = 0; kvh < kKvHeads; ++kvh) {
+            const int qh_base = kvh * kGqa;
+            for (int g = 0; g < kGqa; ++g) {
+                const int qh = qh_base + g;
+                const int p1 = s_top1[qh];
+                if (p1 >= start_d && p1 < end_d) {
+                    d_sal_mask[p1] |= 1u;
+                    if (p1 > start_d)   d_sal_mask[p1 - 1] |= 1u;
+                    if (p1 + 1 < end_d) d_sal_mask[p1 + 1] |= 1u;
+                }
+                const int p2 = s_top2[qh];
+                if (p2 >= start_d && p2 < end_d) {
+                    d_sal_mask[p2] |= 2u;
+                    if (p2 > start_d)   d_sal_mask[p2 - 1] |= 2u;
+                    if (p2 + 1 < end_d) d_sal_mask[p2 + 1] |= 2u;
+                }
+                const int p3 = s_top3[qh];
+                if (p3 >= start_d && p3 < end_d) {
+                    d_sal_mask[p3] |= 4u;
+                    if (p3 > start_d)   d_sal_mask[p3 - 1] |= 4u;
+                    if (p3 + 1 < end_d) d_sal_mask[p3 + 1] |= 4u;
                 }
             }
+            int out_n = 0;
+            /* Tier 1: Top-1 + dilation */
+            for (int b = start_d; b < end_d; ++b) {
+                if ((d_sal_mask[b] & 1u) != 0u && out_n < kProtectedBlocks) {
+                    s_picks[kvh][out_n++] = b;
+                }
+            }
+            /* Tier 2: Top-2 + dilation */
+            for (int b = start_d; b < end_d; ++b) {
+                const uint8_t m = d_sal_mask[b];
+                if ((m & 1u) == 0u && (m & 2u) != 0u && out_n < kProtectedBlocks) {
+                    s_picks[kvh][out_n++] = b;
+                }
+            }
+            /* Tier 3: Top-3 + dilation, and clear d_sal_mask */
+            for (int b = start_d; b < end_d; ++b) {
+                const uint8_t m = d_sal_mask[b];
+                if (m) {
+                    d_sal_mask[b] = 0;
+                    if ((m & 3u) == 0u && (m & 4u) != 0u && out_n < kProtectedBlocks) {
+                        s_picks[kvh][out_n++] = b;
+                    }
+                }
+            }
+            cnt_kvh[kvh] = out_n;
         }
-        s_out_n = out_n;
-        d_built[2] = out_n;
+
+        int n_prot = cnt_kvh[0];
+        for (int kvh = 1; kvh < kKvHeads; ++kvh) {
+            if (cnt_kvh[kvh] > n_prot) n_prot = cnt_kvh[kvh];
+        }
+        /* Equalize per-KV-head block counts without duplicates */
+        for (int kvh = 0; kvh < kKvHeads; ++kvh) {
+            int out_n = cnt_kvh[kvh];
+            if (out_n >= n_prot) continue;
+            for (int p = 0; p < out_n; ++p) d_sal_mask[s_picks[kvh][p]] = 1u;
+            const int qh_base = kvh * kGqa;
+            for (int g = 0; g < kGqa && out_n < n_prot; ++g) {
+                const int qh = qh_base + g;
+                const int anchors[2] = {s_top1[qh], s_top2[qh]};
+                for (int a = 0; a < 2 && out_n < n_prot; ++a) {
+                    const int p = anchors[a];
+                    if (p < start_d || p >= end_d) continue;
+                    const int nb[2] = {p - 2, p + 2};
+                    for (int k = 0; k < 2 && out_n < n_prot; ++k) {
+                        const int bn = nb[k];
+                        if (bn >= start_d && bn < end_d && d_sal_mask[bn] == 0u) {
+                            d_sal_mask[bn] = 1u;
+                            s_picks[kvh][out_n++] = bn;
+                        }
+                    }
+                }
+            }
+            for (int b = start_d; b < end_d && out_n < n_prot; ++b) {
+                if (d_sal_mask[b] == 0u) {
+                    d_sal_mask[b] = 1u;
+                    s_picks[kvh][out_n++] = b;
+                }
+            }
+            for (int p = 0; p < out_n; ++p) d_sal_mask[s_picks[kvh][p]] = 0u;
+            cnt_kvh[kvh] = out_n;
+        }
+        s_out_n = n_prot;
+        d_built[2] = n_prot;
     }
     __syncthreads();
 
-    /* Copy exact selected Level-0 blocks (no duplicate padding) into dst_pyr_kv[kSinkBlocks + n_groups ..] */
+    /* Copy each KV head independently from its own salient block list */
     const int dst_prot0 = kSinkBlocks + n_groups;
     for (int p = 0; p < s_out_n; ++p) {
-        const uint8_t* s_ptr = src_kv + (size_t)bt[s_picks[p]] * (size_t)blk_stride;
-        uint8_t* d_ptr = dst_pyr_kv + (size_t)(dst_prot0 + p) * (size_t)blk_stride;
-        for (long off = tid; off < blk_stride; off += 256) d_ptr[off] = s_ptr[off];
+        for (int kvh = 0; kvh < kKvHeads; ++kvh) {
+            const uint8_t* s_ptr = src_kv + (size_t)bt[s_picks[kvh][p]] * (size_t)blk_stride
+                                          + (size_t)kvh * (size_t)head_stride;
+            uint8_t* d_ptr = dst_pyr_kv + (size_t)(dst_prot0 + p) * (size_t)blk_stride
+                                        + (size_t)kvh * (size_t)head_stride;
+            for (long off = tid; off < head_stride; off += 256) d_ptr[off] = s_ptr[off];
+        }
     }
 }
 
