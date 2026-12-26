@@ -709,13 +709,21 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                 if (a.window < 0) {
                     const int end_2x = a.seqused_k[3];
                     if (end_2x > 64 && kbase >= 64 && kbase < end_2x) {
-                        const int end_8x = a.seqused_k[1];
-                        const int end_4x = a.seqused_k[2];
-                        const float bias = (kbase < end_8x) ? 3.0f
-                                         : (kbase < end_4x) ? 2.0f
-                                                            : 1.0f;
-                        #pragma unroll
-                        for (int e = 0; e < 8; ++e) sc[e] += bias; /* exact log2(8/4/2) for 3-level TMU mipmap */
+                        const int stride = a.seqused_k[4];
+                        const uint8_t* rem_tbl = reinterpret_cast<const uint8_t*>(a.seqused_k + 8);
+                        const int m = (int)rem_tbl[(size_t)kvc * (size_t)stride + (size_t)(kbase >> 4)];
+                        if (m == 0) {
+                            #pragma unroll
+                            for (int e = 0; e < 8; ++e) sc[e] = -INFINITY;
+                        } else {
+                            constexpr float kLog2Lut[9] = {
+                                0.0f, 0.0f, 1.0f, 1.5849625f, 2.0f,
+                                2.3219281f, 2.5849625f, 2.8073549f, 3.0f
+                            };
+                            const float bias = (m <= 8) ? kLog2Lut[m] : 0.0f;
+                            #pragma unroll
+                            for (int e = 0; e < 8; ++e) sc[e] += bias;
+                        }
                     }
                 }
             }

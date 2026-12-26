@@ -310,18 +310,11 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                 const bool p_en = (pst->layer_ord >= 0 && pst->layer_ord < 32)
                                && ((pmask & (1u << pst->layer_ord)) != 0u);
                 if (p_en) {
-                    (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_dequant_k,
-                                   dim3(128), dim3(128), 0,
+                    (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_build_mip_k,
+                                   dim3(128), dim3(32), 0,
                                    (const uint8_t*)a->kv, a->block_table, a->seqused_k,
                                    a->kv_block_stride, a->kv_head_stride,
-                                   pst->d_pyr_kv, pst->d_stage_k, pst->d_stage_v,
-                                   pst->d_built, pyr_min);
-                    (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_sample4x_k,
-                                   dim3(128), dim3(32), 0,
-                                   a->block_table, a->seqused_k,
-                                   a->kv_block_stride, a->kv_head_stride,
-                                   pst->d_stage_k, pst->d_stage_v, pst->d_pyr_kv,
-                                   pst->d_built, pyr_min);
+                                   pst->d_pyr_kv, pst->d_built, pyr_min);
                     (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_salient_score_k,
                                    dim3(128), dim3(256), 0,
                                    (const uint16_t*)a->q, (const uint8_t*)a->kv, a->block_table,
@@ -331,7 +324,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                                    dim3(1), dim3(256), 0,
                                    (const uint8_t*)a->kv, a->block_table, a->seqused_k,
                                    a->kv_block_stride, pst->d_sal_scores, pst->d_sal_mask,
-                                   pst->d_pyr_kv, pst->d_built, pyr_min);
+                                   pst->d_pyr_kv, pst->d_built, pst->d_su, pyr_min);
                     (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_copy_recent_k,
                                    dim3(128), dim3(128), 0,
                                    (const uint8_t*)a->kv, a->block_table, a->seqused_k,
