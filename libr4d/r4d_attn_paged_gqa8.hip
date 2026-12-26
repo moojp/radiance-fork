@@ -304,7 +304,8 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
         if (pyr_min > 0 && a->window == 0 && a->num_seqs == 1 && a->q_len <= 16 &&
             a->kv && a->block_table && a->seqused_k && a->max_ctx >= pyr_min) {
             if (auto* pst = r4d_tmu_pyr::get_pyr_state(a->kv, a->max_blocks,
-                                                       a->kv_block_stride, a->kv_head_stride)) {
+                                                       a->kv_block_stride, a->kv_head_stride,
+                                                       pyr_min)) {
                 const uint32_t pmask = r4d_tmu_pyr::pyr_layer_mask_env();
                 const bool p_en = (pst->layer_ord >= 0 && pst->layer_ord < 32)
                                && ((pmask & (1u << pst->layer_ord)) != 0u);
@@ -316,7 +317,7 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
                                    pst->d_pyr_kv, pst->d_stage_k, pst->d_stage_v,
                                    pst->d_built, pyr_min);
                     (void)R4D_EMIT(stream, r4d_tmu_pyr::tmu_pyr_sample4x_k,
-                                   dim3(128), dim3(128), 0,
+                                   dim3(128), dim3(32), 0,
                                    a->block_table, a->seqused_k,
                                    a->kv_block_stride, a->kv_head_stride,
                                    pst->d_stage_k, pst->d_stage_v, pst->d_pyr_kv,

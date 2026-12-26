@@ -85,16 +85,17 @@ __device__ __forceinline__ uint16_t f32_to_f16_bits(float f) {
 struct PyrLayerState {
     int      layer_ord     = -1;
     int      max_pyr_blks  = 0;
+    int      score_stride  = 0;
     long     blk_stride    = 0;
     long     head_stride   = 0;
     uint8_t* d_pyr_kv      = nullptr; /* [max_pyr_blks * blk_stride] */
     __half*  d_stage_k     = nullptr; /* shared across layers: [max_groups, 2, 64, 128] fp16 */
     __half*  d_stage_v     = nullptr; /* shared across layers: [max_groups, 2, 64, 128] fp16 */
-    float*   d_sal_scores  = nullptr; /* shared across layers: [max_blks] */
+    float*   d_sal_scores  = nullptr; /* shared across layers: [kQHeads * score_stride] */
     uint8_t* d_sal_mask    = nullptr; /* shared across layers: [max_blks] */
     int32_t* d_bt          = nullptr; /* [max_pyr_blks] = [0, 1, 2, ...] */
     int32_t* d_su          = nullptr; /* [1] */
-    int32_t* d_built       = nullptr; /* [3]: [0]=n_far_groups_built, [1]=bt0_sig, [2]=n_protected_copied */
+    int32_t* d_built       = nullptr; /* [6]: [0]=n_groups/n_blocks, [1]=bt0_sig, [2]=n_protected, [3]=last_seq_len, [4]=mode(0=pass,1=pyr), [5]=score_stride */
 };
 
 static inline int pyr_min_ctx_env() {
@@ -116,9 +117,11 @@ static inline uint32_t pyr_layer_mask_env() {
 }
 
 static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
-                                           long kv_block_stride, long kv_head_stride) {
+                                           long kv_block_stride, long kv_head_stride,
+                                           int min_ctx) {
     static std::mutex mu;
     static std::unordered_map<const void*, PyrLayerState*> states;
+    static std::vector<void*> retired_ptrs; /* keep superseded allocations alive for recorded passes */
     static __half*  shared_stage_k = nullptr;
     static __half*  shared_stage_v = nullptr;
     static float*   shared_scores  = nullptr;
@@ -127,67 +130,100 @@ static inline PyrLayerState* get_pyr_state(const void* kv_ptr, int max_blocks,
     static int shared_max_blks   = 0;
 
     std::lock_guard<std::mutex> lk(mu);
-    const int need_groups = (max_blocks + 3) / 4 + 16;
-    const int need_blks   = max_blocks + kProtectedBlocks + 32;
+    constexpr int kInitSrcBlks = 16384; /* 262,144 tokens: allocate once so recorded passes never see realloc */
+    const int eff_src_blks     = (max_blocks > kInitSrcBlks) ? max_blocks : kInitSrcBlks;
+    const int need_groups      = (eff_src_blks + kDownFactor - 1) / kDownFactor + 16;
+    const int need_src_blks    = eff_src_blks + 32;
+    const int passthrough_blks = (min_ctx > 0) ? ((min_ctx + kBlockSize - 1) / kBlockSize + 32) : 0;
+    const int compressed_blks  = need_groups + kSinkBlocks + kProtectedBlocks + kRecentBlocks + 32;
+    const int need_blks        = (passthrough_blks > compressed_blks) ? passthrough_blks : compressed_blks;
+
     auto it = states.find(kv_ptr);
     if (it != states.end() && it->second->max_pyr_blks >= need_blks &&
-        shared_max_groups >= need_groups && shared_max_blks >= need_blks) {
+        shared_max_groups >= need_groups && shared_max_blks >= need_src_blks) {
         it->second->d_stage_k    = shared_stage_k;
         it->second->d_stage_v    = shared_stage_v;
         it->second->d_sal_scores = shared_scores;
         it->second->d_sal_mask   = shared_mask;
+        if (it->second->score_stride != shared_max_blks) {
+            (void)hipMemcpy(it->second->d_built + 5, &shared_max_blks, sizeof(int32_t), hipMemcpyHostToDevice);
+            it->second->score_stride = shared_max_blks;
+        }
         return it->second;
     }
 
     if (shared_max_groups < need_groups) {
-        if (shared_stage_k) (void)hipFree(shared_stage_k);
-        if (shared_stage_v) (void)hipFree(shared_stage_v);
-        int gcap = 4096;
-        while (gcap < need_groups) gcap *= 2;
-        const size_t sb = (size_t)gcap * kKvHeads * 64 * kHeadDim * sizeof(__half);
-        if (hipMalloc(&shared_stage_k, sb) != hipSuccess ||
-            hipMalloc(&shared_stage_v, sb) != hipSuccess) {
+        __half* new_sk = nullptr;
+        __half* new_sv = nullptr;
+        const size_t sb = (size_t)need_groups * kKvHeads * 64 * kHeadDim * sizeof(__half);
+        if (hipMalloc(&new_sk, sb) != hipSuccess ||
+            hipMalloc(&new_sv, sb) != hipSuccess) {
+            if (new_sk) (void)hipFree(new_sk);
+            if (new_sv) (void)hipFree(new_sv);
             return nullptr;
         }
-        shared_max_groups = gcap;
+        if (shared_stage_k) retired_ptrs.push_back(shared_stage_k);
+        if (shared_stage_v) retired_ptrs.push_back(shared_stage_v);
+        shared_stage_k    = new_sk;
+        shared_stage_v    = new_sv;
+        shared_max_groups = need_groups;
     }
-    if (shared_max_blks < need_blks) {
-        if (shared_scores) (void)hipFree(shared_scores);
-        if (shared_mask)   (void)hipFree(shared_mask);
-        int bcap = 16384;
-        while (bcap < need_blks) bcap *= 2;
-        if (hipMalloc(&shared_scores, (size_t)bcap * sizeof(float)) != hipSuccess ||
-            hipMalloc(&shared_mask,   (size_t)bcap) != hipSuccess) {
+    if (shared_max_blks < need_src_blks) {
+        float* new_sc   = nullptr;
+        uint8_t* new_mk = nullptr;
+        if (hipMalloc(&new_sc, (size_t)kQHeads * (size_t)need_src_blks * sizeof(float)) != hipSuccess ||
+            hipMalloc(&new_mk, (size_t)need_src_blks) != hipSuccess) {
+            if (new_sc) (void)hipFree(new_sc);
+            if (new_mk) (void)hipFree(new_mk);
             return nullptr;
         }
-        (void)hipMemset(shared_mask, 0, (size_t)bcap);
-        shared_max_blks = bcap;
+        (void)hipMemset(new_mk, 0, (size_t)need_src_blks);
+        if (shared_scores) retired_ptrs.push_back(shared_scores);
+        if (shared_mask)   retired_ptrs.push_back(shared_mask);
+        shared_scores   = new_sc;
+        shared_mask     = new_mk;
+        shared_max_blks = need_src_blks;
     }
 
     auto* st = (it != states.end()) ? it->second : new PyrLayerState();
     if (st->layer_ord < 0) st->layer_ord = (int)states.size();
-    if (st->d_pyr_kv) (void)hipFree(st->d_pyr_kv);
-    if (st->d_bt)     (void)hipFree(st->d_bt);
-    if (st->d_su)     (void)hipFree(st->d_su);
-    if (st->d_built)  (void)hipFree(st->d_built);
 
-    int cap = 4096;
-    while (cap < need_blks) cap *= 2;
+    const int cap = need_blks;
+    uint8_t* new_pyr_kv = nullptr;
+    int32_t* new_bt     = nullptr;
+    int32_t* new_su     = nullptr;
+    int32_t* new_built  = nullptr;
+
+    if (hipMalloc(&new_pyr_kv, (size_t)cap * (size_t)kv_block_stride) != hipSuccess ||
+        hipMalloc(&new_bt,     (size_t)cap * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&new_su,     2 * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&new_built,  6 * sizeof(int32_t)) != hipSuccess) {
+        if (new_pyr_kv) (void)hipFree(new_pyr_kv);
+        if (new_bt)     (void)hipFree(new_bt);
+        if (new_su)     (void)hipFree(new_su);
+        if (new_built)  (void)hipFree(new_built);
+        return nullptr;
+    }
+    if (st->d_pyr_kv) retired_ptrs.push_back(st->d_pyr_kv);
+    if (st->d_bt)     retired_ptrs.push_back(st->d_bt);
+    if (st->d_su)     retired_ptrs.push_back(st->d_su);
+    if (st->d_built)  retired_ptrs.push_back(st->d_built);
+
     st->max_pyr_blks = cap;
     st->blk_stride   = kv_block_stride;
     st->head_stride  = kv_head_stride;
+    st->d_pyr_kv     = new_pyr_kv;
+    st->d_bt         = new_bt;
+    st->d_su         = new_su;
+    st->d_built      = new_built;
     st->d_stage_k    = shared_stage_k;
     st->d_stage_v    = shared_stage_v;
     st->d_sal_scores = shared_scores;
     st->d_sal_mask   = shared_mask;
 
-    if (hipMalloc(&st->d_pyr_kv, (size_t)cap * (size_t)kv_block_stride) != hipSuccess ||
-        hipMalloc(&st->d_bt,     (size_t)cap * sizeof(int32_t)) != hipSuccess ||
-        hipMalloc(&st->d_su,     2 * sizeof(int32_t)) != hipSuccess ||
-        hipMalloc(&st->d_built,  3 * sizeof(int32_t)) != hipSuccess) {
-        return nullptr;
-    }
-    (void)hipMemset(st->d_built, 0, 3 * sizeof(int32_t));
+    int32_t h_built[6] = {0, 0, 0, 0, 0, shared_max_blks};
+    (void)hipMemcpy(st->d_built, h_built, sizeof(h_built), hipMemcpyHostToDevice);
+    st->score_stride = shared_max_blks;
     std::vector<int32_t> h_bt(cap);
     for (int i = 0; i < cap; ++i) h_bt[i] = i;
     (void)hipMemcpy(st->d_bt, h_bt.data(), (size_t)cap * sizeof(int32_t), hipMemcpyHostToDevice);
@@ -216,8 +252,8 @@ __global__ __launch_bounds__(128) void tmu_pyr_dequant_k(
     const int n_groups = far_blks / kDownFactor;
 
     const int bt0_sig = bt[0];
-    int prev = d_built[0];
-    if (n_groups < prev || d_built[1] != bt0_sig) prev = 0;
+    const bool was_pyr = (d_built[4] == 1 && d_built[1] == bt0_sig);
+    const int prev = (was_pyr && d_built[0] <= n_groups) ? d_built[0] : 0;
     if (prev >= n_groups) return;
 
     const int d = (int)threadIdx.x;
@@ -252,8 +288,8 @@ __global__ __launch_bounds__(128) void tmu_pyr_dequant_k(
     }
 }
 
-/* Kernel 2: RDNA 4 TMU hardware RGBA16F 4x bilinear downsample (separate kernel = 100% cache coherent!). */
-__global__ __launch_bounds__(128) void tmu_pyr_sample4x_k(
+/* Kernel 2: RDNA 4 TMU hardware RGBA16F 4x bilinear downsample (1 wave32, zero LDS/barriers!). */
+__global__ __launch_bounds__(32) void tmu_pyr_sample4x_k(
     const int32_t* __restrict__ bt,
     const int32_t* __restrict__ seqused,
     long blk_stride,
@@ -273,15 +309,11 @@ __global__ __launch_bounds__(128) void tmu_pyr_sample4x_k(
     const int n_groups = far_blks / kDownFactor;
 
     const int bt0_sig = bt[0];
-    int prev = d_built[0];
-    if (n_groups < prev || d_built[1] != bt0_sig) prev = 0;
+    const bool was_pyr = (d_built[4] == 1 && d_built[1] == bt0_sig);
+    const int prev = (was_pyr && d_built[0] <= n_groups) ? d_built[0] : 0;
     if (prev >= n_groups) return;
 
-    const int d = (int)threadIdx.x;
-    const int tex_x = d >> 2;
-    const int comp  = d & 3;
-    __shared__ float s_abs_k[128], s_abs_v[128];
-
+    const int tx = (int)threadIdx.x; /* 0..31: each lane owns one RGBA16F texel (4 dims) */
     Samp4 samp_pod = make_gfx12_sampler_linear_unnorm();
     u32x4 samp = {samp_pod.s[0], samp_pod.s[1], samp_pod.s[2], samp_pod.s[3]};
 
@@ -305,33 +337,45 @@ __global__ __launch_bounds__(128) void tmu_pyr_sample4x_k(
             for (int t = 0; t < kBlockSize; ++t) {
                 const float y0 = (float)(t * 4) + 1.0f;
                 const float y1 = (float)(t * 4) + 3.0f;
-                f32x4 k01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tex_x + 0.5f, y0, tex_k, samp, true, 0, 0);
-                f32x4 k23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tex_x + 0.5f, y1, tex_k, samp, true, 0, 0);
-                f32x4 v01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tex_x + 0.5f, y0, tex_v, samp, true, 0, 0);
-                f32x4 v23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tex_x + 0.5f, y1, tex_v, samp, true, 0, 0);
-                const float fk = 0.5f * (k01[comp] + k23[comp]);
-                const float fv = 0.5f * (v01[comp] + v23[comp]);
+                f32x4 k01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tx + 0.5f, y0, tex_k, samp, true, 0, 0);
+                f32x4 k23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tx + 0.5f, y1, tex_k, samp, true, 0, 0);
+                f32x4 v01 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tx + 0.5f, y0, tex_v, samp, true, 0, 0);
+                f32x4 v23 = __builtin_amdgcn_image_sample_lz_2d_v4f32_f32(0xF, (float)tx + 0.5f, y1, tex_v, samp, true, 0, 0);
 
-                s_abs_k[d] = fabsf(fk);
-                s_abs_v[d] = fabsf(fv);
-                __syncthreads();
-                for (int off = 64; off > 0; off >>= 1) {
-                    if (d < off) {
-                        s_abs_k[d] = fmaxf(s_abs_k[d], s_abs_k[d + off]);
-                        s_abs_v[d] = fmaxf(s_abs_v[d], s_abs_v[d + off]);
-                    }
-                    __syncthreads();
+                float fk[4], fv[4];
+                float max_k = 0.0f, max_v = 0.0f;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    fk[c] = 0.5f * (k01[c] + k23[c]);
+                    fv[c] = 0.5f * (v01[c] + v23[c]);
+                    max_k = fmaxf(max_k, fabsf(fk[c]));
+                    max_v = fmaxf(max_v, fabsf(fv[c]));
                 }
-                const float ks = fmaxf(s_abs_k[0] / 127.0f, 1e-7f);
-                const float vs = fmaxf(s_abs_v[0] / 127.0f, 1e-7f);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    max_k = fmaxf(max_k, __shfl_xor(max_k, off, 32));
+                    max_v = fmaxf(max_v, __shfl_xor(max_v, off, 32));
+                }
+                const float ks = fmaxf(max_k / 127.0f, 1e-7f);
+                const float vs = fmaxf(max_v / 127.0f, 1e-7f);
+                const float inv_ks = 1.0f / ks;
+                const float inv_vs = 1.0f / vs;
+
+                uint32_t pk = 0u, pv = 0u;
+                #pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const uint32_t qk = (uint32_t)(uint8_t)(int8_t)max(-127, min(127, (int)rintf(fk[c] * inv_ks)));
+                    const uint32_t qv = (uint32_t)(uint8_t)(int8_t)max(-127, min(127, (int)rintf(fv[c] * inv_vs)));
+                    pk |= (qk << (c * 8));
+                    pv |= (qv << (c * 8));
+                }
                 uint8_t* dst_row = dst_h + (size_t)t * kRowBytes;
-                dst_row[d]            = (uint8_t)(int8_t)max(-127, min(127, (int)rintf(fk / ks)));
-                dst_row[kHeadDim + d] = (uint8_t)(int8_t)max(-127, min(127, (int)rintf(fv / vs)));
-                if (d == 0) {
+                *(uint32_t*)(dst_row + tx * 4)            = pk;
+                *(uint32_t*)(dst_row + kHeadDim + tx * 4) = pv;
+                if (tx == 0) {
                     *(uint16_t*)(dst_row + 256) = f32_to_f16_bits(ks);
                     *(uint16_t*)(dst_row + 258) = f32_to_f16_bits(vs);
                 }
-                __syncthreads();
             }
         }
     }
@@ -356,7 +400,13 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_score_k(
     const int n_blocks = (seq_len + kBlockSize - 1) / kBlockSize;
     const int far_blks = n_blocks - kSinkBlocks - kRecentBlocks;
     if (far_blks < kDownFactor) return;
-    if (d_built[2] > 0 && d_built[1] == bt[0]) return; /* already protected for this prompt! */
+    const bool was_pyr = (d_built[4] == 1 && d_built[1] == bt[0]);
+    const int n_groups = far_blks / kDownFactor;
+    const bool need_salient = (!was_pyr || d_built[2] <= 0 || n_groups != d_built[0] ||
+                               seq_len < d_built[3] || (seq_len - d_built[3]) > 16);
+    if (!need_salient) return;
+    const int score_stride = d_built[5];
+    if (score_stride <= 0) return;
 
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -373,8 +423,10 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_score_k(
     const int d0 = lane * 4;
     for (int b = kSinkBlocks + (int)blockIdx.x * 8 + wave; b < n_far_end; b += (int)gridDim.x * 8) {
         const uint8_t* blk_ptr = src_kv + (size_t)bt[b] * (size_t)blk_stride;
-        float best_b = -1e30f;
         for (int kvh = 0; kvh < kKvHeads; ++kvh) {
+            float best_g[kGqa];
+            #pragma unroll
+            for (int g = 0; g < kGqa; ++g) best_g[g] = -1e30f;
             const uint8_t* h_ptr = blk_ptr + (size_t)kvh * (size_t)head_stride;
             for (int t = 0; t < kBlockSize; ++t) {
                 const uint8_t* row = h_ptr + (size_t)t * kRowBytes;
@@ -388,11 +440,16 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_score_k(
                     const float* qp = &s_q[kvh * kGqa + g][d0];
                     float dot = qp[0] * kf0 + qp[1] * kf1 + qp[2] * kf2 + qp[3] * kf3;
                     for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor(dot, off, 32);
-                    best_b = fmaxf(best_b, dot);
+                    best_g[g] = fmaxf(best_g[g], dot);
+                }
+            }
+            if (lane == 0) {
+                #pragma unroll
+                for (int g = 0; g < kGqa; ++g) {
+                    d_sal_scores[(size_t)(kvh * kGqa + g) * (size_t)score_stride + (size_t)b] = best_g[g];
                 }
             }
         }
-        if (lane == 0) d_sal_scores[b] = best_b;
     }
 }
 
@@ -414,76 +471,115 @@ __global__ __launch_bounds__(256) void tmu_pyr_salient_pack_k(
     const int n_blocks = (seq_len + kBlockSize - 1) / kBlockSize;
     const int far_blks = n_blocks - kSinkBlocks - kRecentBlocks;
     if (far_blks < kDownFactor) return;
-    if (d_built[2] > 0 && d_built[1] == bt[0]) return;
-
     const int tid = (int)threadIdx.x;
     const int n_groups  = far_blks / kDownFactor;
-    const int start_d   = kSinkBlocks;
-    const int end_d     = kSinkBlocks + n_groups * kDownFactor;
-    const int want_peaks = kProtectedBlocks / 3; /* ~42 peaks x 3 dilation <= 128 blocks */
+    const bool was_pyr = (d_built[4] == 1 && d_built[1] == bt[0]);
+    const bool need_salient = (!was_pyr || d_built[2] <= 0 || n_groups != d_built[0] ||
+                               seq_len < d_built[3] || (seq_len - d_built[3]) > 16);
+    if (!need_salient) return;
+    const int score_stride = d_built[5];
+    if (score_stride <= 0) return;
 
-    float lo = 1e30f, hi = -1e30f;
-    for (int b = start_d + tid; b < end_d; b += 256) {
-        const float v = d_sal_scores[b];
-        lo = fminf(lo, v);
-        hi = fmaxf(hi, v);
+    const int start_d = kSinkBlocks;
+    const int end_d   = kSinkBlocks + n_groups * kDownFactor;
+    const int h       = tid >> 3; /* 0..31: Q head */
+    const int sub     = tid & 7;  /* 0..7: 8 threads per head */
+    const float* h_scores = d_sal_scores + (size_t)h * (size_t)score_stride;
+
+    __shared__ float s_v[256];
+    __shared__ int   s_i[256];
+    __shared__ int   s_top1[kQHeads];
+    __shared__ int   s_top2[kQHeads];
+    __shared__ int   s_out_n, s_picks[kProtectedBlocks];
+
+    /* Pass 1: exact Top-1 block per Q head */
+    float v1 = -1e30f;
+    int   i1 = start_d;
+    for (int b = start_d + sub; b < end_d; b += 8) {
+        const float sc = h_scores[b];
+        if (sc > v1) { v1 = sc; i1 = b; }
     }
-    __shared__ float s_lo[256], s_hi[256];
-    __shared__ int s_cnt, s_wpos, s_picks[kProtectedBlocks];
-    s_lo[tid] = lo; s_hi[tid] = hi;
+    s_v[tid] = v1; s_i[tid] = i1;
     __syncthreads();
-    for (int off = 128; off > 0; off >>= 1) {
-        if (tid < off) {
-            s_lo[tid] = fminf(s_lo[tid], s_lo[tid + off]);
-            s_hi[tid] = fmaxf(s_hi[tid], s_hi[tid + off]);
-        }
-        __syncthreads();
-    }
-
-    float a_lo = s_lo[0], a_hi = s_hi[0];
-    for (int iter = 0; iter < 14; ++iter) {
-        const float mid = 0.5f * (a_lo + a_hi);
-        if (tid == 0) s_cnt = 0;
-        __syncthreads();
-        int lc = 0;
-        for (int b = start_d + tid; b < end_d; b += 256)
-            if (d_sal_scores[b] >= mid) ++lc;
-        if (lc) atomicAdd(&s_cnt, lc);
-        __syncthreads();
-        if (s_cnt >= want_peaks) a_lo = mid;
-        else                     a_hi = mid;
-    }
-
-    if (tid == 0) s_wpos = 0;
-    __syncthreads();
-    for (int b = start_d + tid; b < end_d; b += 256) {
-        if (d_sal_scores[b] >= a_lo) {
-            const int pos = atomicAdd(&s_wpos, 1);
-            if (pos < want_peaks) {
-                d_sal_mask[b] = 1;
-                if (b > start_d)   d_sal_mask[b - 1] = 1;
-                if (b + 1 < end_d) d_sal_mask[b + 1] = 1;
+    for (int off = 4; off > 0; off >>= 1) {
+        if (sub < off) {
+            const float ov = s_v[tid + off];
+            const int   oi = s_i[tid + off];
+            if (ov > s_v[tid] || (ov == s_v[tid] && oi < s_i[tid])) {
+                s_v[tid] = ov;
+                s_i[tid] = oi;
             }
         }
+        __syncthreads();
     }
+    if (sub == 0) s_top1[h] = s_i[tid];
+    __syncthreads();
+
+    /* Pass 2: exact Top-2 block per Q head, excluding Top-1's dilation window [b1-1, b1+1] */
+    const int b1 = s_top1[h];
+    float v2 = -1e30f;
+    int   i2 = -1;
+    for (int b = start_d + sub; b < end_d; b += 8) {
+        if (b >= b1 - 1 && b <= b1 + 1) continue;
+        const float sc = h_scores[b];
+        if (sc > v2) { v2 = sc; i2 = b; }
+    }
+    s_v[tid] = v2; s_i[tid] = i2;
+    __syncthreads();
+    for (int off = 4; off > 0; off >>= 1) {
+        if (sub < off) {
+            const float ov = s_v[tid + off];
+            const int   oi = s_i[tid + off];
+            if (oi >= 0 && (s_i[tid] < 0 || ov > s_v[tid] || (ov == s_v[tid] && oi < s_i[tid]))) {
+                s_v[tid] = ov;
+                s_i[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (sub == 0) s_top2[h] = s_i[tid];
     __syncthreads();
 
     if (tid == 0) {
+        for (int qh = 0; qh < kQHeads; ++qh) {
+            const int p1 = s_top1[qh];
+            if (p1 >= start_d && p1 < end_d) {
+                d_sal_mask[p1] |= 1u;
+                if (p1 > start_d)   d_sal_mask[p1 - 1] |= 1u;
+                if (p1 + 1 < end_d) d_sal_mask[p1 + 1] |= 1u;
+            }
+            const int p2 = s_top2[qh];
+            if (p2 >= start_d && p2 < end_d) {
+                d_sal_mask[p2] |= 2u;
+                if (p2 > start_d)   d_sal_mask[p2 - 1] |= 2u;
+                if (p2 + 1 < end_d) d_sal_mask[p2 + 1] |= 2u;
+            }
+        }
         int out_n = 0;
+        /* All 32 heads' Top-1 + dilation first (guaranteed <= 96 <= 128!) */
         for (int b = start_d; b < end_d; ++b) {
-            if (d_sal_mask[b]) {
-                d_sal_mask[b] = 0;
+            if (d_sal_mask[b] & 1u) {
                 if (out_n < kProtectedBlocks) s_picks[out_n++] = b;
             }
         }
-        while (out_n < kProtectedBlocks) s_picks[out_n++] = start_d; /* pad if < 128 */
-        d_built[2] = kProtectedBlocks;
+        /* Fill remaining capacity with Top-2 + dilation and clear d_sal_mask */
+        for (int b = start_d; b < end_d; ++b) {
+            const uint8_t m = d_sal_mask[b];
+            if (m) {
+                d_sal_mask[b] = 0;
+                if ((m & 1u) == 0u && (m & 2u) != 0u && out_n < kProtectedBlocks) {
+                    s_picks[out_n++] = b;
+                }
+            }
+        }
+        s_out_n = out_n;
+        d_built[2] = out_n;
     }
     __syncthreads();
 
-    /* Copy all 128 protected Level-0 blocks into dst_pyr_kv[kSinkBlocks + n_groups ..] */
+    /* Copy exact selected Level-0 blocks (no duplicate padding) into dst_pyr_kv[kSinkBlocks + n_groups ..] */
     const int dst_prot0 = kSinkBlocks + n_groups;
-    for (int p = 0; p < kProtectedBlocks; ++p) {
+    for (int p = 0; p < s_out_n; ++p) {
         const uint8_t* s_ptr = src_kv + (size_t)bt[s_picks[p]] * (size_t)blk_stride;
         uint8_t* d_ptr = dst_pyr_kv + (size_t)(dst_prot0 + p) * (size_t)blk_stride;
         for (long off = tid; off < blk_stride; off += 256) d_ptr[off] = s_ptr[off];
@@ -505,10 +601,12 @@ __global__ __launch_bounds__(128) void tmu_pyr_copy_recent_k(
     const int n_blocks = (seq_len + kBlockSize - 1) / kBlockSize;
     const int far_blks = n_blocks - kSinkBlocks - kRecentBlocks;
     if (seq_len < min_ctx || far_blks < kDownFactor) {
-        /* Incremental passthrough: copy all blocks once, then only the last 2 active blocks! */
+        /* Incremental passthrough: copy all blocks once, then only the last 3 active blocks! */
         const int bt0_sig = (n_blocks > 0) ? bt[0] : -1;
-        int prev = (d_built[1] == bt0_sig && d_built[2] == 0 && d_built[0] <= n_blocks)
-                   ? max(0, d_built[0] - 2) : 0;
+        const bool was_pass = (d_built[4] == 0 && d_built[1] == bt0_sig &&
+                               d_built[0] <= n_blocks &&
+                               seq_len >= d_built[3] && (seq_len - d_built[3]) <= 16);
+        const int prev = was_pass ? max(0, d_built[0] - 3) : 0;
         for (int b = prev + (int)blockIdx.x; b < n_blocks; b += (int)gridDim.x) {
             const uint8_t* s_ptr = src_kv + (size_t)bt[b] * (size_t)blk_stride;
             uint8_t* d_ptr = dst_pyr_kv + (size_t)b * (size_t)blk_stride;
@@ -518,6 +616,8 @@ __global__ __launch_bounds__(128) void tmu_pyr_copy_recent_k(
             d_built[0] = n_blocks;
             d_built[1] = bt0_sig;
             d_built[2] = 0;
+            d_built[3] = seq_len;
+            d_built[4] = 0;
             d_su[0] = seq_len;
             d_su[1] = 0;
         }
@@ -527,10 +627,15 @@ __global__ __launch_bounds__(128) void tmu_pyr_copy_recent_k(
     const int n_groups  = far_blks / kDownFactor;
     const int rem_far   = far_blks - n_groups * kDownFactor;
     const int tail_cnt  = rem_far + kRecentBlocks;
+    const int n_prot    = d_built[2];
     const int src_tail0 = kSinkBlocks + n_groups * kDownFactor;
-    const int dst_tail0 = kSinkBlocks + n_groups + kProtectedBlocks;
+    const int dst_tail0 = kSinkBlocks + n_groups + n_prot;
+    const bool was_pyr  = (d_built[4] == 1 && d_built[1] == bt[0]);
+    const bool full_tail = (!was_pyr || n_groups != d_built[0] ||
+                            seq_len < d_built[3] || (seq_len - d_built[3]) > 16);
+    const int start_i   = full_tail ? 0 : max(0, tail_cnt - 3);
 
-    for (int i = (int)blockIdx.x; i < tail_cnt; i += (int)gridDim.x) {
+    for (int i = start_i + (int)blockIdx.x; i < tail_cnt; i += (int)gridDim.x) {
         const uint8_t* s_ptr = src_kv + (size_t)bt[src_tail0 + i] * (size_t)blk_stride;
         uint8_t* d_ptr = dst_pyr_kv + (size_t)(dst_tail0 + i) * (size_t)blk_stride;
         for (long off = (long)threadIdx.x; off < blk_stride; off += 128) d_ptr[off] = s_ptr[off];
@@ -539,6 +644,8 @@ __global__ __launch_bounds__(128) void tmu_pyr_copy_recent_k(
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         d_built[0] = n_groups;
         d_built[1] = bt[0];
+        d_built[3] = seq_len;
+        d_built[4] = 1;
         const int total_blks = dst_tail0 + tail_cnt;
         const int tail_pad = n_blocks * kBlockSize - seq_len;
         d_su[0] = total_blks * kBlockSize - tail_pad;
