@@ -1066,7 +1066,7 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
          * ErnieDspark) cannot close the gate; a drafter that genuinely stages closes it in
          * kvstage_run. */
         int64_t covered = 0;
-        if (sv) {
+        if (sv && sv->slots > 1) {
             const bool ring_view =
                 kv_pass_view(plan.phase, plan.n_tok, n_seq, plan.n_spec) == KVView::Ring;
             const bool in_ring = (int64_t)bt_max_id < sv->slots;

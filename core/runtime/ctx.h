@@ -187,6 +187,10 @@ struct KVPoolBinding {
     KVViewState ring;
     KVViewState stage;
     bool        has_stage = false;
+    bool        host_decode       = false;
+    uint8_t*    host_base         = nullptr;
+    int64_t     host_layer_stride = 0;
+    int64_t     host_blocks       = 0;
     /* True once a staged pass actually wrote or staged into this group's pool at depth 1 (set in
      * kvstage_run). Guards the Stage->Ring reset so a pass that switched views without touching
      * this group (e.g. a block drafter) never wipes the ring maps unnecessarily. */

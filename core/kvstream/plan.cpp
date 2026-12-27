@@ -2,9 +2,18 @@
 #include "kvstream/plan.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
 namespace rad {
+
+bool kvstream_host_decode_env() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_TMU_PYR_HOST_L4");
+        return e && e[0] && std::atoi(e) != 0;
+    }();
+    return on;
+}
 
 int64_t kv_pool_bytes(const KVGroupPlan& p, int64_t slots, int64_t context_blocks) {
     if (!p.paged()) return p.n_states * p.bytes_per_state;
@@ -167,8 +176,22 @@ KVStreamRing kvstream_ring_shape(const Config& cfg, int64_t ctx, int64_t block_s
 }
 
 void kvstream_ring(const Config& cfg, int64_t ctx, int64_t block_size, int64_t sel_pitch,
-                   KVStreamRing* out, int64_t n_layers, int64_t declared_slots) {
+                   KVStreamRing* out, int64_t n_layers, int64_t declared_slots,
+                   bool host_decode) {
     *out = kvstream_ring_shape(cfg, ctx, block_size);
+    if (host_decode) {
+        const int64_t bs = block_size > 0 ? block_size : 1;
+        const int64_t asked = cfg.kv_resident > 0 ? (cfg.kv_resident + bs - 1) / bs : 0;
+        if (asked > 0 && asked < out->ctx_blocks && out->ctx_blocks > 1) {
+            out->ring_blocks = 1;
+        } else {
+            out->ring_blocks = out->ctx_blocks;
+        }
+        out->raised_blocks = 0;
+        out->free_blocks   = 0;
+        out->by_union      = false;
+        return;
+    }
     if (!out->streams()) return;   /* absent, 0, or a ring that covers the context */
 
     /* The decode-step bound is always positive here: a group reaches this only when kvstream_ops
@@ -232,7 +255,8 @@ int kvstream_cap_probe(KVManager& probe, Config& cfg, const Program& prog, int64
     if (!ops.streams()) return RAD_OK;
     KVStreamRing ring;
     /* The raised ring, so the budget and the carve take the same depth. */
-    kvstream_ring(cfg, ctx, p->block_size, ops.sel_pitch, &ring, p->n_layers, ops.slots);
+    kvstream_ring(cfg, ctx, p->block_size, ops.sel_pitch, &ring, p->n_layers, ops.slots,
+                  ops.host_decode());
     if (!ring.streams()) return RAD_OK;
     cfg.kv_streams = true;
     probe.cap_resident_tokens(g, ring.ring_blocks * p->block_size);

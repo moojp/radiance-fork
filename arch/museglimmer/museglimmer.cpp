@@ -49,6 +49,24 @@ static bool muse_draft_is_dflash2(const RadModelMeta* meta) {
     return da && std::strstr(da, "DFlash2");
 }
 
+static bool muse_host_l4_enabled() {
+    static const bool on = [] {
+        const char* hl = std::getenv("RADIANCE_TMU_PYR_HOST_L4");
+        const char* mc = std::getenv("RADIANCE_TMU_PYR_MIN_CTX");
+        return hl && hl[0] && std::atoi(hl) != 0 && mc && mc[0] && std::atoi(mc) > 0;
+    }();
+    return on;
+}
+
+static uint32_t muse_pyr_mask() {
+    static const uint32_t m = [] {
+        const char* e = std::getenv("RADIANCE_TMU_PYR_MASK");
+        if (!e || !e[0]) return 0x0bffu; /* default keep10_12 exact */
+        return (uint32_t)std::strtoul(e, nullptr, 0);
+    }();
+    return m;
+}
+
 /* The family's shape, as the bf16 plugin states it: 52 layers, hidden 6656, ffn 19968, vocab
  * 202048; sliding_window 2048 with the sliding layers owning the rotary; q and the output gate
  * separate checkpoint tensors; four centered norms a layer; a weightless q/k RMS norm with
@@ -135,6 +153,7 @@ struct MuseJunction {
 struct Layer {
     int full = 0;      /* full attention (no window, no rope in this family) */
     int rope = 0;      /* carries a rotary (the sliding layers) */
+    bool full_exact = false; /* kept resident in VRAM under Host-L4 split */
 
     rad_weight w_norm = 0, w_post = 0;
     rad_weight w_fnorm = 0, w_fpost = 0;
@@ -158,7 +177,7 @@ struct Layer {
     uint8_t premap = 0;
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
-    rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
+    rad_op op_qkv_store = 0, op_kv = 0, op_kv_stream = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
@@ -176,7 +195,8 @@ struct Model {
     float softcap  = 0;   /* final_logit_softcapping; 0: none */
     int64_t window = 0;   /* sliding_window */
 
-    rad_kvgroup kv_win = 0, kv_full = 0;
+    rad_kvgroup kv_win = 0, kv_full = 0, kv_full_exact = 0;
+    bool host_l4_split = false;
 
     /* the residual stream and the two vocabulary edges */
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
@@ -357,6 +377,30 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     gd.n_head_kv = g.n_head_kv;
     gd.head_dim  = g.head_dim;
     m.kv_full = rad_decl_kv_group(b, nm.f("kv_full"), &gd);
+    const bool host_l4_active = (ctx->kv_stream_ok != 0 && ctx->kv_resident_blocks > 0 &&
+                                 muse_host_l4_enabled());
+    const uint32_t pmask = muse_pyr_mask();
+    if (host_l4_active) {
+        int n_pyr = 0, n_exact = 0, f_ord = 0;
+        for (int64_t l = 0; l < g.n_layer; ++l) {
+            if (!full[(size_t)l]) continue;
+            if (f_ord < 32 && ((pmask & (1u << f_ord)) == 0u)) ++n_exact;
+            else ++n_pyr;
+            ++f_ord;
+        }
+        if (n_pyr > 0 && n_exact > 0) {
+            m.kv_full_exact = rad_decl_kv_group(b, nm.f("kv_full_exact"), &gd);
+            if (m.kv_full_exact == 0) {
+                fprintf(stderr, "radiance: museglimmer: kv_full_exact group failed to declare\n");
+                return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(rad_kv_group_dense_read(b, m.kv_full_exact));
+            m.host_l4_split = true;
+            rad_note(b, "Host-L4 split: %d NoPE layers in kv_full (streamed host mirror), "
+                        "%d exact NoPE layers in kv_full_exact (VRAM dense-read, mask=0x%x)",
+                     n_pyr, n_exact, pmask);
+        }
+    }
     g.kv_dtype = rad_dtype_name(kvdt);
     if (m.kv_win == 0 || m.kv_full == 0) {
         fprintf(stderr, "radiance: museglimmer: a KV group failed to declare\n");
@@ -587,10 +631,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Geom gn = g;
     gn.wadd = 1.0f;
 
+    int full_ord = 0;
     for (int l = 0; l < g.n_layer; ++l) {
         Layer&   lay  = m.layers[(size_t)l];
         lay.full     = full[(size_t)l];
         lay.rope     = theta[(size_t)l] > 0.0f;
+        bool is_exact = false;
+        if (lay.full) {
+            is_exact = m.host_l4_split && full_ord < 32 && ((pmask & (1u << full_ord)) == 0u);
+            ++full_ord;
+        }
+        lay.full_exact = is_exact;
         RAD_ARCH_TRY(rot_mask(l, &lay.rot));
         {   /* a rotated linear premap mapped: its probe does not map it again */
             LinearQ* const rl[7] = { &lay.rq, &lay.rgate, &lay.rk, &lay.rv,
@@ -601,7 +652,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (m.rotated_i8)
             for (int i = 0; i < 7; ++i) n_plain += !(lay.rot & (1u << i));
         const bool   glob = lay.full;
-        rad_kvgroup  kg   = glob ? m.kv_full : m.kv_win;
+        rad_kvgroup  kg   = !glob ? m.kv_win : (is_exact ? m.kv_full_exact : m.kv_full);
         const Geom&  gr   = lay.rope ? m.g_rope : m.g;
 
         /* -- weights. Shapes are [out, in]; gemm_nt reads B transposed. The linears are declared
@@ -701,7 +752,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * the separate ops. The attention op below asks for RAD_KV_BLOCK; the group's block size
          * can only be read back once that op has resolved, which is after this point. */
         if ((g.head_dim == 128 || g.head_dim == 256 || g.head_dim == 512) &&
-            !std::strcmp(g.dtype, "bf16") && rad_op_declared(b, "qkv_norm_rope_kv_store")) {
+            !std::strcmp(g.dtype, "bf16") && !(host_l4_active && glob && !is_exact) &&
+            rad_op_declared(b, "qkv_norm_rope_kv_store")) {
             const RadParam qp[] = {
                 RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                 RAD_INT("n_head", g.n_head), RAD_INT("n_head_kv", g.n_head_kv),
@@ -763,6 +815,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                           RAD_STR("kv_dtype", g.kv_dtype)),
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
+        if (host_l4_active && glob && !is_exact && rad_op_declared(b, "kv_store_streamed")) {
+            lay.op_kv_stream = rw(b, RAD_OP(b, "kv_store_streamed",
+                                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                                RAD_INT("head_dim", g.head_dim),
+                                                RAD_INT("n_head_kv", g.n_head_kv),
+                                                RAD_INT("block_size", rad_kv_block_size(b, kg)),
+                                                RAD_STR("kv_dtype", g.kv_dtype)),
+                                     RAD_NOWEIGHTS),
+                                  {m.b_k, m.b_v}, {});
+        }
 
         /* out = attn * sigmoid(gate): fused act_mul when declared, otherwise sigmoid + mul. */
         if (rad_op_declared(b, "act_mul")) {
@@ -1129,11 +1191,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
     bool skip_attn_norm = false;
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
-        const rad_kvgroup kg = l.full ? m.kv_full : m.kv_win;
+        const rad_kvgroup kg = !l.full ? m.kv_win : (l.full_exact ? m.kv_full_exact : m.kv_full);
         const RadKVGroupBatch* kvb = kv_batch(batch, kg);
         const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
         const int32_t* table = kvb ? kvb->block_table  : nullptr;
         const int32_t* used  = kvb ? kvb->seqused      : nullptr;
+        const bool streaming = (kvb && kvb->stream);
 
         /* -- attention. An IQ8R layer issues LinearQ's ops over the int8 pairs; a linear that
          * declared a quantiser (op_q) issues it first, over the pair's bf16 plane. */
@@ -1154,15 +1217,32 @@ static void step(RadCtx* c, const RadBatch* batch) {
                       RAD_NONE, RAD_NONE,
                       praw(slot, RAD_I32, T), kv_cache(kg, (int)li));
         } else {
+            const bool staged = streaming ? kv_stage_wait(c, kg, kvb, (int)li) : false;
             RAD_ISSUE_N(c, l.op_qn, T * m.g.n_head,      brows(m.b_q, T), RAD_NONE, brows(m.b_q, T));
             RAD_ISSUE_N(c, l.op_kn, T * m.g.n_head_kv,   brows(m.b_k, T), RAD_NONE, brows(m.b_k, T));
             if (l.rope) {
                 RAD_ISSUE(c, l.op_rq, brows(m.b_q, T), rope_posmc(m.g, batch, T));
                 RAD_ISSUE(c, l.op_rk, brows(m.b_k, T), rope_posmc(m.g, batch, T));
             }
-            RAD_ISSUE(c, l.op_kv,
-                      brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
-                      kv_cache(kg, (int)li));
+            if (streaming) {
+                const KVStreamLayer S = kv_stream_layer(c, kg, (int)li, kvb);
+                if (!l.op_kv_stream || !S.host || S.blocks <= 0) {
+                    rad_step_fail(c, "museglimmer: Host-L4 stream active but kv_store_streamed missing");
+                    return;
+                }
+                RAD_ISSUE(c, l.op_kv_stream,
+                          brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
+                          kv_cache(kg, (int)li), praw(S.res, RAD_I32, S.blocks),
+                          praw2(S.host, RAD_U8, S.blocks, S.bbytes));
+                if (staged)
+                    RAD_ISSUE(c, l.op_kv,
+                              brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
+                              kv_cache(kg, (int)li));
+            } else {
+                RAD_ISSUE(c, l.op_kv,
+                          brows(m.b_k, T), brows(m.b_v, T), praw(slot, RAD_I32, T),
+                          kv_cache(kg, (int)li));
+            }
         }
         /* The longest query length, not the token count, selects the attention band. */
         RAD_ISSUE_N(c, l.op_attn, batch->max_q_len,
@@ -1172,6 +1252,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(m.b_attn, T));
+        if (streaming) kv_stage_next(c, kg, (int)li);
         if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
@@ -1239,6 +1320,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    if (muse_host_l4_enabled()) out->kv_stream_ok = 1;
     if (MuseTower::present(meta)) out->enc_merge = 4;
     /* The drafter denoises `block_size` positions, the anchor row proposes nothing. */
     if (muse_draft_is_dflash2(meta)) {

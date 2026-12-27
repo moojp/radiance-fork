@@ -1023,6 +1023,28 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
             const int64_t layer = (o.offset >= 0 && (size_t)o.offset < b.layer_slot.size())
                                       ? b.layer_slot[(size_t)o.offset]
                                       : -1;
+            if (b.host_decode && b.depth == 0 && b.host_base && b.host_layer_stride > 0) {
+                if (layer < 0)
+                    return abort_step_msg(h, RAD_E_INVAL,
+                                          fmt("operand %d asks host-decode KV group %u for unbound "
+                                              "layer %lld", i, g, (long long)o.offset));
+                std::memset(&tt, 0, sizeof tt);
+                tt.data  = b.host_base + layer * b.host_layer_stride;
+                tt.dtype = b.dtype;
+                if (b.rank) {
+                    tt.rank = b.rank;
+                    tt.shape[0] = b.host_blocks;
+                    for (uint32_t d = 1; d < b.rank; ++d) tt.shape[d] = b.shape[d];
+                    rad_tensor_pack(&tt);
+                } else {
+                    tt.rank      = 1;
+                    tt.shape[0]  = b.host_layer_stride * 8 /
+                                   (rad_dtype_bits(b.dtype) ? rad_dtype_bits(b.dtype) : 8);
+                    tt.stride[0] = 1;
+                }
+                if (o.rows > 0) tt.shape[0] = o.rows;
+                break;
+            }
             const int64_t off   = kv_binding_offset(b, layer);
             if (layer < 0 || (b.bytes && off + b.layer_stride > b.bytes))
                 return abort_step_msg(h, RAD_E_INVAL,

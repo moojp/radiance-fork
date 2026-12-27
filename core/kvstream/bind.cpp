@@ -15,6 +15,7 @@ void kv_bind_views(const KVGroupPlan& p, KVPoolBinding* b) {
     b->ring.shape0       = p.pool_blocks();
 
     b->has_stage = p.depth == 1;
+    b->host_decode = (p.depth == 1 && p.pool_blocks() == 1 && p.n_blocks > 1);
     if (b->has_stage) {
         b->stage.layer_stride = p.n_blocks * p.layer_bytes_per_block();
         b->stage.bytes        = b->stage.layer_stride;

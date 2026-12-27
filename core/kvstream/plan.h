@@ -96,6 +96,8 @@ int64_t kvstream_ceiling_blocks(const Config& cfg, int64_t sel_pitch);
  * belongs to another group does not count, nor does one that resolved to no kernel (a packed cache
  * layout has no streamed store row). A `kv_dtype=fp8_ds` store may name an opaque U8 row; bring-up
  * admits that exact dtype only when this validator has checked its geometry. */
+bool kvstream_host_decode_env();
+
 struct KVStreamOps {
     bool    resolve   = false;   /* kv_resolve with this group's layer bytes and a sel_pitch */
     bool    store     = false;   /* kv_store_streamed */
@@ -103,11 +105,14 @@ struct KVStreamOps {
     bool    fp8_ds    = false;   /* a validated opaque-byte U8 row with kv_dtype=fp8_ds */
     int64_t sel_pitch = 0;       /* the blocks one selection row can name */
     int64_t slots     = 0;       /* the ring ceiling kv_resolve declares; 0 when it states none */
-    bool streams() const { return resolve && (store || folded); }
+    bool host_decode() const { return !resolve && (store || folded); }
+    bool streams() const {
+        return (resolve && (store || folded)) || (host_decode() && kvstream_host_decode_env());
+    }
     /* The first op missing, for the startup line; null when streams(). */
     const char* missing() const {
-        if (!resolve) return "kv_resolve";
         if (!store && !folded) return "kv_store_streamed";
+        if (!resolve) return "kv_resolve";
         return nullptr;
     }
 };
@@ -135,7 +140,8 @@ KVStreamRing kvstream_ring_shape(const Config& cfg, int64_t ctx, int64_t block_s
  * against) and never to the whole id space (that would stop streaming). Skipped when `n_layers` is
  * 0. */
 void kvstream_ring(const Config& cfg, int64_t ctx, int64_t block_size, int64_t sel_pitch,
-                   KVStreamRing* out, int64_t n_layers = 0, int64_t declared_slots = 0);
+                   KVStreamRing* out, int64_t n_layers = 0, int64_t declared_slots = 0,
+                   bool host_decode = false);
 
 /* Turn the prefix cache's host tier off when a group streams: no entry holding a streamed group
  * can be demoted to it. Returns the MiB turned off, 0 when nothing changed. Call after

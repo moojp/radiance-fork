@@ -97,7 +97,11 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
         return RAD_E_INVAL;
     }
     KVStreamRing ring;
-    kvstream_ring(cfg, ctx, bs, ops.sel_pitch, &ring, (int64_t)gi.layers.size(), ops.slots);
+    kvstream_ring(cfg, ctx, bs, ops.sel_pitch, &ring, (int64_t)gi.layers.size(), ops.slots,
+                  ops.host_decode());
+    if (ops.host_decode() && ring.streams())
+        RAD_INFO("kv streaming: host-L4 stage-only decode mode (group '%s', 1-layer stage %lld blocks)",
+                 gi.name.c_str(), (long long)ring.ctx_blocks);
     if (ring.raised_blocks > 0) {
         /* The line names the floor that bound: one decode step's selection (a correctness bound) or
          * kStreamFloorTokens (a cost bound). */

@@ -167,6 +167,9 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
         const int64_t blocks = bb > 0 ? ks->host_layer_stride / bb : 0;
         const int64_t layers = ks->host_layer_stride > 0
                                    ? ks->host_bytes / ks->host_layer_stride : 0;
+        kb->host_base         = ks->host;
+        kb->host_layer_stride = ks->host_layer_stride;
+        kb->host_blocks       = blocks;
         auto wipe_maps = [&]() -> bool {
             const int r0 = rad_memset_async(ks->res, 0xff,
                                             layers * blocks * (int64_t)sizeof(int32_t), c->stream());
@@ -212,7 +215,12 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 kb->stage_dirty = false;
             }
         } else if (was_dirty && kb->depth == 0) {
-            if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
+            if (kb->host_decode) {
+                stage_pipe_drain(c, st, /*sync_stream=*/false);
+                kb->stage_dirty = false;
+                kb->handoff_runs.clear();
+                kb->handoff_valid = false;
+            } else if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
                 /* A list of the pass that just ended lands before the refill, not after it. */
                 stage_pipe_drain(c, st, /*sync_stream=*/false);
                 bool ok = wipe_maps(), partial = false, ident = false;
@@ -235,15 +243,18 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             } else {
                 kb->stage_dirty = false;
             }
-            kb->handoff_runs.clear();
-            kb->handoff_valid = false;
+            if (!kb->host_decode) {
+                kb->handoff_runs.clear();
+                kb->handoff_valid = false;
+            }
         } else if (kb->depth == 1 && b->draft_pass == 0) {
             /* Entering Stage view from Ring view: wipe stale ring residency maps (`res[blk]`)
              * before any staged store runs so streamed store kernels do not see stale ring slots
              * `rs >= 0` from a prior request and overwrite historical block `rs` inside the stage
              * buffer (which is addressed by block id, not ring slot). */
             bool wiped = true;
-            if (!kb->stage_dirty && blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks)
+            if (!kb->host_decode && !kb->stage_dirty && blocks > 0 && layers > 0 &&
+                ks->slots > 0 && ks->slots < blocks)
                 wiped = wipe_maps();
             if (wiped && dma_stage(c) && st.pipe.inflight < 0) {
                 /* Pre-stage the first bound layer at pass start so its host->VRAM stage copy
